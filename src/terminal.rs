@@ -97,6 +97,16 @@ impl From<Size> for WindowSize {
 #[derive(Clone)]
 pub struct EventProxy(u64, mpsc::UnboundedSender<(u64, Event)>, Arc<AtomicBool>);
 
+impl EventProxy {
+    pub fn new(
+        session: u64,
+        tx: mpsc::UnboundedSender<(u64, Event)>,
+        wakeup: Arc<AtomicBool>,
+    ) -> Self {
+        Self(session, tx, wakeup)
+    }
+}
+
 impl EventListener for EventProxy {
     fn send_event(&self, event: Event) {
         if matches!(&event, Event::Wakeup | Event::MouseCursorDirty)
@@ -104,6 +114,13 @@ impl EventListener for EventProxy {
         {
             return;
         }
+        // icat uses the end of the DA1 response as a barrier after querying
+        // Kitty. Report ANSI color (22) so clients requiring parameters see it.
+        #[cfg(feature = "ghostty-graphics")]
+        let event = match event {
+            Event::PtyWrite(s) if s == "\x1b[?6c" => Event::PtyWrite("\x1b[?6;22c".into()),
+            other => other,
+        };
         //TODO: handle error
         let _ = self.1.send((self.0, event));
     }
@@ -332,6 +349,8 @@ impl Metadata {
 }
 
 pub struct Terminal {
+    #[cfg(feature = "ghostty-graphics")]
+    pub graphics: crate::ghostty::Graphics,
     pub context_menu: Option<MenuState>,
     pub metadata_set: IndexSet<Metadata>,
     pub needs_update: bool,
@@ -417,7 +436,7 @@ impl Terminal {
             cell_height,
         };
         let wakeup_pending = Arc::new(AtomicBool::new(false));
-        let event_proxy = EventProxy(session, event_tx, wakeup_pending.clone());
+        let event_proxy = EventProxy::new(session, event_tx, wakeup_pending.clone());
         let term = Arc::new(FairMutex::new(Term::new(
             config,
             &size,
@@ -431,12 +450,19 @@ impl Terminal {
         #[cfg(windows)]
         let shell_pid = pty.child_watcher().pid().map(|pid| pid.get());
 
+        #[cfg(feature = "ghostty-graphics")]
+        let graphics = crate::ghostty::Graphics::new(size.into(), event_proxy.clone())?;
+        #[cfg(feature = "ghostty-graphics")]
+        let pty = crate::ghostty::GraphicsPty::new(pty, graphics.clone());
+
         let pty_event_loop =
             EventLoop::new(term.clone(), event_proxy, pty, options.drain_on_exit, false)?;
         let notifier = Notifier(pty_event_loop.channel());
         let _pty_join_handle = pty_event_loop.spawn();
 
         Ok(Self {
+            #[cfg(feature = "ghostty-graphics")]
+            graphics,
             active_regex_match: None,
             active_hyperlink_id: None,
             url_regex_search: url_regex_search(),

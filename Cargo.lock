@@ -1475,6 +1475,7 @@ name = "cosmic-term"
 version = "1.12.0"
 dependencies = [
  "alacritty_terminal",
+ "cc",
  "clap_lex",
  "cosmic-files",
  "cosmic-text",
@@ -1488,6 +1489,7 @@ dependencies = [
  "log",
  "open",
  "paste",
+ "polling",
  "regex",
  "ron",
  "rust-embed",

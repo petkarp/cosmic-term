@@ -507,6 +507,18 @@ where
             );
         }
 
+        #[cfg(feature = "ghostty-graphics")]
+        let graphics = {
+            let offset = terminal.term.lock().grid().display_offset();
+            let frame = terminal.graphics.frame(
+                terminal.size(),
+                offset,
+                Rectangle::new(view_position, Size::new(view_w as f32, view_h as f32)),
+            );
+            frame.draw(renderer, 0);
+            frame
+        };
+
         // Render cell backgrounds that do not match default
         terminal.with_buffer(|buffer| {
             for run in buffer.layout_runs() {
@@ -724,12 +736,17 @@ where
             }
         });
 
+        #[cfg(feature = "ghostty-graphics")]
+        graphics.draw(renderer, 1);
         renderer.fill_raw(Raw {
             buffer: terminal.buffer_weak(),
             position: view_position,
             color: Color::from_rgba(1.0, 1.0, 1.0, 1.0), // TODO
             clip_bounds: Rectangle::new(view_position, Size::new(view_w as f32, view_h as f32)),
         });
+
+        #[cfg(feature = "ghostty-graphics")]
+        graphics.draw(renderer, 2);
 
         // Draw scrollbar
         if let Some((start, end)) = terminal.scrollbar() {

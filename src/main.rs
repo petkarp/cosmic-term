@@ -54,6 +54,8 @@ use config::{
     ProfileId,
 };
 mod config;
+#[cfg(feature = "ghostty-graphics")]
+mod ghostty;
 mod mouse_reporter;
 
 use icon_cache::IconCache;
