@@ -1,7 +1,7 @@
 // Copyright 2023 System76 <info@system76.com>
 // SPDX-License-Identifier: GPL-3.0-only
 
-use alacritty_terminal::{event::Event as TermEvent, term, term::color::Colors as TermColors, tty};
+use crate::{pty as tty, screen::Colors as TermColors, terminal::Event as TermEvent};
 use cosmic::iced::clipboard::dnd::DndAction;
 use cosmic::iced::core::keyboard::key::Named;
 use cosmic::iced::keyboard::key::Physical;
@@ -54,9 +54,11 @@ use config::{
     ProfileId,
 };
 mod config;
-#[cfg(feature = "ghostty-graphics")]
 mod ghostty;
+mod keyboard;
 mod mouse_reporter;
+mod pty;
+mod screen;
 
 use icon_cache::IconCache;
 mod icon_cache;
@@ -193,18 +195,6 @@ fn main() -> Result<(), Box<dyn Error>> {
         ..tty::Options::default()
     });
 
-    // Terminal config setup
-    let term_config = term::Config {
-        scrolling_history: 100_000,
-        ..term::Config::default()
-    };
-    // Set up environmental variables for terminal
-    tty::setup_env();
-    // Override TERM for better compatibility
-    unsafe {
-        env::set_var("TERM", "xterm-256color");
-    }
-
     // Set settings
     let mut settings = Settings::default();
     settings = settings.theme(config.app_theme.theme());
@@ -216,7 +206,6 @@ fn main() -> Result<(), Box<dyn Error>> {
         config,
         shortcuts_config,
         startup_options,
-        term_config,
     };
 
     // Run the cosmic app
@@ -244,7 +233,6 @@ pub struct Flags {
     config: Config,
     shortcuts_config: shortcuts::ShortcutsConfig,
     startup_options: Option<tty::Options>,
-    term_config: term::Config,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -542,7 +530,6 @@ pub struct App {
     pointer_tracker: tab_drag::PointerTracker,
     term_event_tx_opt: Option<mpsc::UnboundedSender<(u64, TermEvent)>>,
     startup_options: Option<tty::Options>,
-    term_config: term::Config,
     color_scheme_errors: Vec<String>,
     color_scheme_expanded: Option<(ColorSchemeKind, Option<ColorSchemeId>)>,
     color_scheme_renaming: Option<(ColorSchemeKind, ColorSchemeId, String)>,
@@ -1730,7 +1717,6 @@ impl App {
                                         }),
                                     drain_on_exit: startup_options.drain_on_exit
                                         || profile.drain_on_exit,
-                                    ..startup_options
                                 };
                                 let tab_title_override = if profile.tab_title.is_empty() {
                                     None
@@ -1761,7 +1747,6 @@ impl App {
                             match Terminal::new(
                                 session,
                                 term_event_tx.clone(),
-                                self.term_config.clone(),
                                 options,
                                 &self.config,
                                 *colors,
@@ -2004,7 +1989,6 @@ impl Application for App {
             drag_pointer: None,
             pointer_tracker: Default::default(),
             startup_options: flags.startup_options,
-            term_config: flags.term_config,
             term_event_tx_opt: None,
             color_scheme_errors: Vec::new(),
             color_scheme_expanded: None,
@@ -2254,7 +2238,7 @@ impl Application for App {
                     if let Some(terminal) = tab_model.data::<TerminalHandle>(entity) {
                         let terminal = terminal.lock().unwrap();
                         let mut term = terminal.term.lock();
-                        term.grid_mut().clear_history();
+                        term.clear_history();
                     }
                 }
             }
@@ -3248,44 +3232,7 @@ impl Application for App {
                     TermEvent::Bell => {
                         //TODO: audible or visible bell options?
                     }
-                    TermEvent::ClipboardLoad(kind, callback) => {
-                        match kind {
-                            term::ClipboardType::Clipboard => {
-                                log::info!("clipboard load");
-                                return clipboard::read().map(move |data_opt| {
-                                    //TODO: what to do when data_opt is None?
-                                    callback(&data_opt.unwrap_or_default());
-                                    // We don't need to do anything else
-                                    action::none()
-                                });
-                            }
-                            term::ClipboardType::Selection => {
-                                log::info!("TODO: load selection");
-                            }
-                        }
-                    }
-                    TermEvent::ClipboardStore(kind, data) => match kind {
-                        term::ClipboardType::Clipboard => {
-                            log::info!("clipboard store");
-                            return clipboard::write(data);
-                        }
-                        term::ClipboardType::Selection => {
-                            log::info!("TODO: store selection");
-                        }
-                    },
-                    TermEvent::ColorRequest(index, f) => {
-                        if let Some(tab_model) = self.pane_model.panes.get(pane)
-                            && let Some(terminal) = tab_model.data::<TerminalHandle>(entity)
-                        {
-                            let terminal = terminal.lock().unwrap();
-                            let rgb = terminal.effective_color(index);
-                            let text = f(rgb);
-                            terminal.input_no_scroll(text.into_bytes());
-                        }
-                    }
-                    TermEvent::CursorBlinkingChange => {
-                        //TODO: should we blink the cursor?
-                    }
+                    TermEvent::ClipboardStore(data) => return clipboard::write(data),
                     TermEvent::Exit => {
                         if self.pane_model.remove_tab(pane, entity) {
                             return window::close(self.pane_model.id);
@@ -3316,15 +3263,6 @@ impl Application for App {
                         }
                         return self.refresh_title(Some(pane));
                     }
-                    TermEvent::TextAreaSizeRequest(f) => {
-                        if let Some(tab_model) = self.pane_model.panes.get(pane)
-                            && let Some(terminal) = tab_model.data::<TerminalHandle>(entity)
-                        {
-                            let terminal = terminal.lock().unwrap();
-                            let text = f(terminal.size().into());
-                            terminal.input_no_scroll(text.into_bytes());
-                        }
-                    }
                     TermEvent::Title(title) => {
                         if let Some(tab_model) = self.pane_model.panes.get_mut(pane) {
                             let has_override =
@@ -3340,16 +3278,13 @@ impl Application for App {
                         }
                         return self.refresh_title(Some(pane));
                     }
-                    TermEvent::MouseCursorDirty | TermEvent::Wakeup => {
+                    TermEvent::Wakeup => {
                         if let Some(tab_model) = self.pane_model.panes.get(pane)
                             && let Some(terminal) = tab_model.data::<TerminalHandle>(entity)
                         {
                             let mut terminal = terminal.lock().unwrap();
                             terminal.needs_update = true;
                         }
-                    }
-                    TermEvent::ChildExit(_error_code) => {
-                        //Ignore this for now
                     }
                 }
             }

@@ -26,6 +26,7 @@
               freetype
               libglvnd
               libinput
+              libpng
               libxkbcommon
               vulkan-loader
               wayland

@@ -1,5 +1,8 @@
 # cosmic-term
-COSMIC terminal emulator, built using [alacritty\_terminal](https://docs.rs/alacritty_terminal) that is provided by the [alacritty](https://github.com/alacritty/alacritty) project. `cosmic-term` provides bidirectional rendering and ligatures with a custom renderer based on [cosmic-text](https://github.com/pop-os/cosmic-text).
+COSMIC Terminal uses [libghostty-vt](https://lib.ghostty.org/vt/) for terminal
+emulation. Each tab owns a single Ghostty session for text, scrollback,
+terminal modes, replies, and Kitty images. Rustix provides the PTY and
+[cosmic-text](https://github.com/pop-os/cosmic-text) shapes the text.
 
 The `wgpu` feature, enabled by default, supports GPU rendering using `glyphon`
 and `wgpu`. If `wgpu` is not enabled or fails to initialize, then rendering falls
@@ -19,40 +22,43 @@ original pane. If that pane has closed, the tab goes to the focused
 pane in the main window. Windows opened separately with **New window** run in
 their own processes and cannot exchange tabs.
 
-## Experimental Kitty graphics on Linux
+## Building on Linux
 
-The optional `ghostty-graphics` feature sends each tab's PTY output to
-libghostty-vt for image placement and to Alacritty for text and input.
-COSMIC draws the images with its existing renderer. This uses additional
-memory and CPU for the second terminal state. The two grids can diverge
-on complex reflows or cursor operations.
-
-To build, install the libpng development headers and use Zig 0.17.0 in a
-[Ghostty checkout](https://github.com/ghostty-org/ghostty/tree/d898337d17433100ae042a47a91934160f80c758)
-at commit `d898337d17433100ae042a47a91934160f80c758`.
+In addition to the COSMIC development dependencies, install a C compiler,
+Git, the libpng development headers and Zig 0.17.0. Run these commands
+from the repository root.
 
 ```sh
-# In Ghostty
-zig build -Demit-lib-vt -Doptimize=ReleaseFast
-
-# In cosmic-term
-export GHOSTTY_VT_PREFIX=/absolute/path/to/ghostty/zig-out
-cargo test --locked --features ghostty-graphics
-cargo run --locked --features ghostty-graphics
+scripts/build-ghostty.sh
+cargo test --locked
+cargo run --locked
 ```
 
-The build also looks in `target/ghostty` for `include/ghostty/vt.h` and
-`lib/libghostty-vt.a` if the environment variable is unset. Ghostty is
-linked statically.
+The script checks out the pinned Ghostty source and builds a static VT
+library in `target/ghostty`. Set `ZIG` to an absolute executable path if
+Zig 0.17.0 is outside your PATH. Rerun the script after `cargo clean`.
+
+To use an existing build, set `GHOSTTY_VT_PREFIX` to the absolute path
+of its `zig-out` directory. The C bridge targets Ghostty revision
+[`d898337`](https://github.com/ghostty-org/ghostty/tree/d898337d17433100ae042a47a91934160f80c758).
+The prefix must contain `include/ghostty/vt.h` and `lib/libghostty-vt.a`.
+
+## Kitty graphics
 
 Run `python3 examples/ghostty-graphics/demo.py` from the repository in
 the new terminal to show a color chart. Pass a PNG path to show a picture.
 With Kitty tools installed, try `kitten icat image.png`.
 
-The feature supports direct RGB, RGBA and PNG transfers, including chunked
+The terminal supports direct RGB, RGBA and PNG transfers, including chunked
 data. Use `--transfer-mode=stream` for clients that need an explicit mode.
-File and shared memory transfers are disabled. Animation playback and the
-Kitty keyboard protocol are outside the scope of this feature.
+File and shared memory transfers are disabled. Animation playback is unsupported.
+
+## Kitty keyboard protocol
+
+Applications can enable the Kitty keyboard protocol independently in each tab.
+This lets them distinguish Shift+Enter from Enter and Ctrl+I from Tab, and
+request key repeats and releases. COSMIC Terminal shortcuts take priority.
+When an application disables the protocol, regular terminal input resumes.
 
 ## Color Schemes
 

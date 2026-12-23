@@ -1,30 +1,36 @@
-//! Per-session Kitty graphics. Ghostty mirrors the PTY so it can resolve
-//! placements against the terminal grid, including alternate screens.
-use crate::terminal::{EventProxy, Size};
-use alacritty_terminal::{
-    event::{Event, EventListener, OnResize, WindowSize},
-    tty::{ChildEvent, EventedPty, EventedReadWrite, Pty},
+//! Ghostty owns the parser, screen, scrollback and images. Only a viewport
+//! worth of styled cells is copied for COSMIC's text shaping.
+use crate::terminal::{EventProxy, Size, TerminalScroll};
+use crate::{
+    keyboard::{KeyInput, Stroke},
+    pty::WindowSize,
+    screen::{Cell, Colors, Column, Flags, Line, Point, Side, TermMode},
+    terminal::Event,
 };
 use cosmic::iced::core::{
     Rectangle,
     image::{Handle, Image, Renderer as _},
+    keyboard::key::Physical,
     renderer::Renderer as _,
 };
-use polling::{PollMode, Poller};
+use regex::Regex;
 use std::{
-    collections::HashMap,
-    ffi::c_void,
-    io::{self, Read},
-    ptr::NonNull,
-    sync::{Arc, Mutex, OnceLock},
+    collections::HashMap, ffi::c_void, io, ops::RangeInclusive, ptr::NonNull, sync::OnceLock,
 };
+use vte::ansi::{Color, CursorShape, Rgb};
 
+type Raw = *mut c_void;
 #[repr(C)]
-#[derive(Default, Clone, Copy, PartialEq, Eq)]
-struct Cursor {
-    history: u64,
-    x: u16,
-    y: u16,
+#[derive(Clone, Copy, Default)]
+struct GridCell {
+    codepoint: u32,
+    fg: [u8; 4],
+    bg: [u8; 4],
+    underline: [u8; 4],
+    flags: u16,
+    reserved: u16,
+    width: u8,
+    extras: u8,
 }
 
 // Mirrors Placement in ghostty.c. Pixels never escape the locked frame read.
@@ -51,88 +57,360 @@ struct Placement {
     sh: u32,
 }
 
-type Raw = *mut c_void;
 unsafe extern "C" {
     fn ct_init() -> bool;
-    fn ct_new(ctx: Raw, cols: u16, rows: u16) -> Raw;
+    fn ct_new(ctx: Raw, cols: u16, rows: u16, history: usize) -> Raw;
     fn ct_free(g: Raw);
-    fn ct_resize(g: Raw, cols: u16, rows: u16, width: u16, height: u16);
+    fn ct_resize(g: Raw, cols: u16, rows: u16, width: u16, height: u16) -> bool;
     fn ct_write(g: Raw, bytes: *const u8, len: usize);
-    fn ct_cursor(g: Raw) -> Cursor;
-    fn ct_frame(g: Raw, offset: usize) -> bool;
+    fn ct_kitty_keyboard(g: Raw) -> bool;
+    fn ct_encode_key(g: Raw, input: *const KeyInput<'_>, buf: *mut u8, len: usize) -> usize;
+    fn ct_mode(g: Raw, number: u16) -> bool;
+    fn ct_alternate(g: Raw) -> bool;
+    fn ct_bar(g: Raw, history: *mut u64, offset: *mut u64);
+    fn ct_scroll(g: Raw, row: usize);
+    fn ct_clear_history(g: Raw);
+    fn ct_colors(g: Raw, colors: *const [u8; 3]);
+    fn ct_frame(g: Raw, x: *mut u16, y: *mut u16, style: *mut u32) -> bool;
     fn ct_next(g: Raw, p: *mut Placement) -> bool;
+    fn ct_row(g: Raw, row: u32, cells: *mut GridCell, cols: usize, wrap: *mut bool) -> bool;
+    fn ct_uri(g: Raw, row: u32, col: u16, buf: *mut u8, len: usize) -> usize;
+    fn ct_graphemes(g: Raw, row: u32, col: u16, buf: *mut u32, len: usize) -> usize;
+    fn ct_cursor_color(g: Raw, color: *mut [u8; 3]) -> bool;
 }
 
-// Called synchronously by Ghostty. The boxed event proxy outlives the terminal.
+// All callbacks are synchronous. Rust owns the proxy until ct_free returns.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn ct_reply(ctx: Raw, bytes: *const u8, len: usize) {
+unsafe extern "C" fn ct_event(ctx: Raw, kind: u32, bytes: *const u8, len: usize) {
     let proxy = unsafe { &*ctx.cast::<EventProxy>() };
-    let bytes = unsafe { std::slice::from_raw_parts(bytes, len) };
-    if let Ok(reply) = std::str::from_utf8(bytes) {
-        proxy.send_event(Event::PtyWrite(reply.to_owned()));
-    }
+    let bytes = if len == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(bytes, len) }
+    };
+    let text = String::from_utf8_lossy(bytes);
+    proxy.send_event(match kind {
+        0 => Event::PtyWrite(text.into_owned()),
+        1 if text.is_empty() => Event::ResetTitle,
+        1 => Event::Title(text.into_owned()),
+        2 => Event::Bell,
+        3 => Event::ClipboardStore(text.into_owned()),
+        _ => return,
+    });
 }
 
-struct State {
+#[derive(Clone, Copy)]
+pub struct Cursor {
+    pub point: Point,
+    pub shape: CursorShape,
+    pub color: Option<Rgb>,
+}
+
+pub struct Screen {
     raw: NonNull<c_void>,
-    _events: Box<EventProxy>,
-    seen_graphics: bool,
+    events: Box<EventProxy>,
+    cols: usize,
+    rows: usize,
     cache: HashMap<(u32, u64), Handle>,
+    pressed: std::collections::HashSet<Physical>,
+    pub cursor: Cursor,
+    pub selection: Option<Selection>,
+    cells: Vec<Cell>,
+    first: i32,
 }
 
-// The terminal has no thread affinity. All accesses, including destruction,
-// are exclusive and the renderer only receives owned handles.
-unsafe impl Send for State {}
-impl Drop for State {
+// No thread affinity. All accesses are serialized by the session mutex.
+unsafe impl Send for Screen {}
+impl Drop for Screen {
     fn drop(&mut self) {
         unsafe { ct_free(self.raw.as_ptr()) };
     }
 }
 
-#[derive(Clone)]
-pub struct Graphics(Arc<Mutex<State>>);
-
-impl Graphics {
-    pub fn new(size: WindowSize, events: EventProxy) -> io::Result<Self> {
+impl Screen {
+    pub fn new(
+        size: WindowSize,
+        events: EventProxy,
+        history: usize,
+        colors: &Colors,
+    ) -> io::Result<Self> {
         static INIT: OnceLock<bool> = OnceLock::new();
         if !*INIT.get_or_init(|| unsafe { ct_init() }) {
             return Err(io::Error::other("Ghostty PNG callback unavailable"));
         }
         let mut events = Box::new(events);
         let raw = NonNull::new(unsafe {
-            ct_new((&raw mut *events).cast(), size.num_cols, size.num_lines)
+            ct_new(
+                (&raw mut *events).cast(),
+                size.num_cols,
+                size.num_lines,
+                history,
+            )
         })
-        .ok_or_else(|| io::Error::other("cannot initialize Ghostty graphics"))?;
-        let graphics = Self(Arc::new(Mutex::new(State {
+        .ok_or_else(|| io::Error::other("cannot initialize Ghostty"))?;
+        let mut screen = Self {
             raw,
-            _events: events,
-            seen_graphics: false,
+            events,
+            pressed: Default::default(),
+            cols: 0,
+            rows: 0,
             cache: HashMap::new(),
-        })));
-        graphics.resize(size);
-        Ok(graphics)
+            cursor: Cursor {
+                point: Point::new(Line(0), Column(0)),
+                shape: CursorShape::Block,
+                color: None,
+            },
+            selection: None,
+            cells: vec![],
+            first: 0,
+        };
+        if !screen.resize(size) {
+            return Err(io::Error::other("cannot size Ghostty screen"));
+        }
+        screen.set_colors(colors);
+        Ok(screen)
     }
 
-    fn resize(&self, size: WindowSize) {
-        let state = self.0.lock().unwrap();
-        unsafe {
+    pub fn set_colors(&mut self, colors: &Colors) {
+        let palette: [[u8; 3]; 258] = std::array::from_fn(|i| {
+            let Rgb { r, g, b } = colors[i].unwrap_or_default();
+            [r, g, b]
+        });
+        unsafe { ct_colors(self.raw.as_ptr(), palette.as_ptr()) };
+    }
+
+    pub fn resize(&mut self, size: WindowSize) -> bool {
+        let cols = size.num_cols.max(1);
+        let rows = size.num_lines.max(1);
+        if !unsafe {
             ct_resize(
-                state.raw.as_ptr(),
-                size.num_cols.max(1),
-                size.num_lines.max(1),
+                self.raw.as_ptr(),
+                cols,
+                rows,
                 size.cell_width.max(1),
                 size.cell_height.max(1),
-            );
+            )
+        } {
+            return false;
+        }
+        self.cols = cols.into();
+        self.rows = rows.into();
+        true
+    }
+
+    pub fn write(&mut self, bytes: &[u8]) {
+        let before = self
+            .selection
+            .as_ref()
+            .map(|_| (self.bar().0, self.alternate()));
+        unsafe { ct_write(self.raw.as_ptr(), bytes.as_ptr(), bytes.len()) };
+        if !self.pressed.is_empty() && !unsafe { ct_kitty_keyboard(self.raw.as_ptr()) } {
+            self.reset_keys();
+        }
+        if let Some((old, alt)) = before {
+            let history = self.bar().0;
+            if self.alternate() != alt || old > history {
+                self.selection = None;
+            } else if let Some(s) = &mut self.selection {
+                s.start.0.line.0 -= (history - old) as i32;
+                s.end.0.line.0 -= (history - old) as i32;
+            }
         }
     }
 
-    pub fn frame(&self, size: Size, offset: usize, viewport: Rectangle) -> Frame {
-        let mut state = self.0.lock().unwrap();
-        let raw = state.raw.as_ptr();
-        let mut frame = Frame::default();
-        if !state.seen_graphics || !unsafe { ct_frame(raw, offset) } {
-            return frame;
+    fn alternate(&self) -> bool {
+        unsafe { ct_alternate(self.raw.as_ptr()) }
+    }
+    pub fn reset_keys(&mut self) {
+        self.pressed.clear();
+    }
+
+    // None selects COSMIC's legacy path. An empty encoded sequence is a
+    // deliberate suppression, e.g. a release without event reporting.
+    pub fn encode_key(&mut self, stroke: Stroke<'_>) -> Option<Vec<u8>> {
+        let raw = self.raw.as_ptr();
+        if !unsafe { ct_kitty_keyboard(raw) } {
+            self.reset_keys();
+            return None;
         }
+        if stroke.release && !self.pressed.remove(&stroke.physical) {
+            // The press belonged to a shortcut, another tab, or a previous mode.
+            return Some(Vec::new());
+        }
+        let input = stroke.input();
+        let mut bytes = vec![0; 64];
+        let mut len = unsafe { ct_encode_key(raw, &input, bytes.as_mut_ptr(), bytes.len()) };
+        if len > bytes.len() && len <= 65536 {
+            bytes.resize(len, 0);
+            len = unsafe { ct_encode_key(raw, &input, bytes.as_mut_ptr(), bytes.len()) };
+        }
+        if len > bytes.len() {
+            log::warn!("Ghostty could not encode a key event");
+            return None;
+        }
+        bytes.truncate(len);
+        if !stroke.release && !bytes.is_empty() {
+            self.pressed.insert(stroke.physical);
+        }
+        Some(bytes)
+    }
+
+    pub fn mode(&self) -> TermMode {
+        let mut mode = TermMode::empty();
+        for (code, flag) in [
+            (1, TermMode::APP_CURSOR),
+            (1000, TermMode::MOUSE_REPORT_CLICK),
+            (1002, TermMode::MOUSE_DRAG),
+            (1003, TermMode::MOUSE_MOTION),
+            (1004, TermMode::FOCUS_IN_OUT),
+            (1005, TermMode::UTF8_MOUSE),
+            (1006, TermMode::SGR_MOUSE),
+            (2004, TermMode::BRACKETED_PASTE),
+        ] {
+            if unsafe { ct_mode(self.raw.as_ptr(), code) } {
+                mode |= flag;
+            }
+        }
+        mode.set(TermMode::ALT_SCREEN, self.alternate());
+        mode
+    }
+    pub fn synchronized(&self) -> bool {
+        unsafe { ct_mode(self.raw.as_ptr(), 2026) }
+    }
+
+    pub fn bar(&self) -> (usize, usize) {
+        let (mut history, mut offset) = (0, 0);
+        unsafe { ct_bar(self.raw.as_ptr(), &mut history, &mut offset) };
+        (history as usize, offset as usize)
+    }
+
+    pub fn scroll_display(&mut self, scroll: TerminalScroll) {
+        let (history, offset) = self.bar();
+        let top = history.saturating_sub(offset);
+        let row = match scroll {
+            TerminalScroll::Top => 0,
+            TerminalScroll::Bottom => history,
+            TerminalScroll::Delta(n) => top.saturating_add_signed(-(n as isize)),
+            TerminalScroll::PageUp => top.saturating_sub(self.rows),
+            TerminalScroll::PageDown => top + self.rows,
+        }
+        .min(history);
+        if row != top {
+            unsafe { ct_scroll(self.raw.as_ptr(), row) };
+            self.events.send_event(Event::Wakeup);
+        }
+    }
+    pub fn clear_history(&mut self) {
+        self.selection = None;
+        unsafe { ct_clear_history(self.raw.as_ptr()) };
+        self.events.send_event(Event::Wakeup);
+    }
+
+    fn extra<T: Default + Copy>(mut read: impl FnMut(&mut [T]) -> usize) -> Vec<T> {
+        let mut buf = vec![T::default(); 32];
+        let mut len = read(&mut buf);
+        if len > buf.len() {
+            if len > 65536 {
+                return vec![];
+            }
+            buf.resize(len, T::default());
+            len = read(&mut buf);
+        }
+        buf.truncate(len);
+        buf
+    }
+
+    fn read_row(&self, row: u32, scratch: &mut [GridCell], cells: &mut Vec<Cell>) {
+        let mut wrap = false;
+        if !unsafe {
+            ct_row(
+                self.raw.as_ptr(),
+                row,
+                scratch.as_mut_ptr(),
+                scratch.len(),
+                &mut wrap,
+            )
+        } {
+            cells.resize(cells.len() + self.cols, Cell::default());
+            return;
+        }
+        for (x, c) in scratch.iter().enumerate() {
+            let mut cell = c.to_cell();
+            if c.extras & 1 != 0 {
+                for ch in Self::extra(|buf| unsafe {
+                    ct_graphemes(
+                        self.raw.as_ptr(),
+                        row,
+                        x as u16,
+                        buf.as_mut_ptr(),
+                        buf.len(),
+                    )
+                })
+                .into_iter()
+                .skip(1)
+                .filter_map(char::from_u32)
+                {
+                    cell.extra.get_or_insert_default().combining.push(ch);
+                }
+            }
+            if c.extras & 2 != 0
+                && let Ok(uri) = String::from_utf8(Self::extra(|buf| unsafe {
+                    ct_uri(
+                        self.raw.as_ptr(),
+                        row,
+                        x as u16,
+                        buf.as_mut_ptr(),
+                        buf.len(),
+                    )
+                }))
+                && !uri.is_empty()
+            {
+                cell.extra.get_or_insert_default().link = Some(uri.into());
+            }
+            cells.push(cell);
+        }
+        if wrap && let Some(last) = cells.last_mut() {
+            last.flags.insert(Flags::WRAPLINE);
+        }
+    }
+
+    pub fn refresh(&mut self, size: Size) -> Frame {
+        let (history, offset) = self.bar();
+        self.first = -(offset as i32);
+        let mut cells = std::mem::take(&mut self.cells);
+        cells.clear();
+        let mut scratch = vec![GridCell::default(); self.cols];
+        for i in 0..self.rows {
+            self.read_row((history - offset + i) as u32, &mut scratch, &mut cells);
+        }
+        self.cells = cells;
+        let (mut x, mut y, mut style) = (0, 0, 4);
+        let raw = self.raw.as_ptr();
+        let ok = unsafe { ct_frame(raw, &mut x, &mut y, &mut style) };
+        let mut color = [0; 3];
+        let override_color = unsafe { ct_cursor_color(raw, &mut color) };
+        let [r, g, b] = color;
+        self.cursor = Cursor {
+            color: override_color.then_some(Rgb { r, g, b }),
+            point: Point::new(Line(y.into()), Column(x.into())),
+            shape: match style {
+                0 => CursorShape::Beam,
+                1 => CursorShape::Block,
+                2 => CursorShape::Underline,
+                3 => CursorShape::HollowBlock,
+                _ => CursorShape::Hidden,
+            },
+        };
+        if !ok {
+            return Frame::default();
+        }
+        let viewport = Rectangle {
+            x: 0.,
+            y: 0.,
+            width: size.width as f32,
+            height: size.height as f32,
+        };
+        let mut frame = Frame::default();
         let mut visible = HashMap::new();
         let mut p = Placement::default();
         while unsafe { ct_next(raw, &mut p) } {
@@ -160,7 +438,7 @@ impl Graphics {
             let key = (p.id, p.generation);
             let Some(handle) = visible
                 .get(&key)
-                .or_else(|| state.cache.get(&key))
+                .or_else(|| self.cache.get(&key))
                 .cloned()
                 .or_else(|| unsafe { p.copy_image() })
             else {
@@ -169,7 +447,7 @@ impl Graphics {
             visible.insert(key, handle.clone());
             frame.0.push((p.layer, handle, bounds, clip));
         }
-        state.cache = visible;
+        self.cache = visible;
         frame
     }
 }
@@ -202,163 +480,448 @@ impl Placement {
 #[derive(Default)]
 pub struct Frame(Vec<(u32, Handle, Rectangle, Rectangle)>);
 impl Frame {
-    pub fn draw(&self, renderer: &mut cosmic::Renderer, layer: u32) {
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    pub fn draw(&self, renderer: &mut cosmic::Renderer, origin: cosmic::iced::Point, layer: u32) {
         for (z, handle, bounds, clip) in &self.0 {
             if *z == layer {
-                renderer.with_layer(*clip, |r| {
-                    r.draw_image(Image::new(handle.clone()), *bounds, *clip);
+                let shift = cosmic::iced::Vector::new(origin.x, origin.y);
+                renderer.with_layer(*clip + shift, |r| {
+                    r.draw_image(Image::new(handle.clone()), *bounds + shift, *clip + shift);
                 });
             }
         }
     }
 }
 
-// Alacritty ignores APC strings. Mirror only the cursor movement caused
-// by Kitty commands, leaving all other escape handling to Alacritty.
-#[derive(Default)]
-struct Stream {
-    prefix: u8,
-    start: Option<Cursor>,
-    pending: Vec<u8>,
-}
+impl GridCell {
+    fn color([tag, r, g, b]: [u8; 4]) -> Option<Color> {
+        match tag {
+            1 => Some(Color::Indexed(r)),
+            2 => Some(Color::Spec(Rgb { r, g, b })),
+            _ => None,
+        }
+    }
 
-impl Stream {
-    fn feed(&mut self, state: &mut State, bytes: &[u8]) {
-        let raw = state.raw.as_ptr();
-        let mut start = 0;
-        for (i, &byte) in bytes.iter().enumerate() {
-            if self.prefix == 2 && byte == b'G' && self.start.is_none() {
-                let part = &bytes[start..=i];
-                unsafe { ct_write(raw, part.as_ptr(), part.len()) };
-                self.start = Some(unsafe { ct_cursor(raw) });
-                state.seen_graphics = true;
-                self.pending.extend_from_slice(part);
-                start = i + 1;
-            } else if self.prefix == 1
-                && byte == b'\\'
-                && let Some(before) = self.start.take()
-            {
-                let part = &bytes[start..=i];
-                unsafe { ct_write(raw, part.as_ptr(), part.len()) };
-                self.pending.extend_from_slice(part);
-                start = i + 1;
-                let after = unsafe { ct_cursor(raw) };
-                if after != before {
-                    use std::io::Write;
-                    let scroll = after.history.saturating_sub(before.history);
-                    if scroll > 0 {
-                        write!(self.pending, "\x1b[{scroll}S").unwrap();
-                    }
-                    write!(
-                        self.pending,
-                        "\x1b[{};{}H",
-                        u32::from(after.y) + 1,
-                        u32::from(after.x) + 1
-                    )
-                    .unwrap();
-                }
-            } else if matches!(byte, 0x18 | 0x1a) || (self.prefix == 1 && byte != b'\\') {
-                self.start = None;
-            }
-            self.prefix = match (self.prefix, byte) {
-                (_, 0x1b) => 1,
-                (1, b'_') => 2,
-                _ => 0,
-            };
+    fn to_cell(self) -> Cell {
+        let mut cell = Cell::default();
+        if self.codepoint != 0 && self.codepoint != 0x10eeee {
+            cell.c = char::from_u32(self.codepoint).unwrap_or(char::REPLACEMENT_CHARACTER);
         }
-        let tail = &bytes[start..];
-        if !tail.is_empty() {
-            unsafe { ct_write(raw, tail.as_ptr(), tail.len()) };
-            self.pending.extend_from_slice(tail);
+        if let Some(c) = Self::color(self.fg) {
+            cell.fg = c;
         }
+        if let Some(c) = Self::color(self.bg) {
+            cell.bg = c;
+        }
+        if let Some(c) = Self::color(self.underline) {
+            cell.underline = Some(c);
+        }
+        cell.flags = match self.width {
+            1 => Flags::WIDE_CHAR,
+            2 => Flags::WIDE_CHAR_SPACER,
+            3 => Flags::LEADING_WIDE_CHAR_SPACER,
+            _ => Flags::empty(),
+        };
+        // GhosttyStyleFlags from ghostty/vt/style.h.
+        cell.flags |= Flags::from_bits_truncate(self.flags & 0x7f);
+        cell.flags |= match (self.flags >> 8) & 7 {
+            1 => Flags::UNDERLINE,
+            2 => Flags::DOUBLE_UNDERLINE,
+            3 => Flags::UNDERCURL,
+            4 => Flags::DOTTED_UNDERLINE,
+            5 => Flags::DASHED_UNDERLINE,
+            _ => Flags::empty(),
+        };
+        cell
     }
 }
 
-pub struct GraphicsPty {
-    inner: Pty,
-    graphics: Graphics,
-    stream: Stream,
+pub type Match = RangeInclusive<Point>;
+pub struct Indexed<'a> {
+    pub point: Point,
+    pub cell: &'a Cell,
 }
-
-impl GraphicsPty {
-    pub fn new(inner: Pty, graphics: Graphics) -> Self {
+pub enum SelectionType {
+    Simple,
+    Semantic,
+    Lines,
+}
+pub struct Selection {
+    kind: SelectionType,
+    start: (Point, Side),
+    end: (Point, Side),
+}
+impl Selection {
+    pub fn new(kind: SelectionType, point: Point, side: Side) -> Self {
         Self {
-            inner,
-            graphics,
-            stream: Stream::default(),
+            kind,
+            start: (point, side),
+            end: (point, side),
+        }
+    }
+    pub fn update(&mut self, point: Point, side: Side) {
+        self.end = (point, side);
+    }
+}
+
+fn append_text(text: &mut String, cell: &Cell) {
+    if !cell
+        .flags
+        .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+    {
+        text.push(cell.c);
+        if let Some(extra) = cell.zerowidth() {
+            text.extend(extra);
         }
     }
 }
 
-impl Read for GraphicsPty {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.stream.pending.is_empty() {
-            let count = self.inner.reader().read(buf)?;
-            let mut state = self.graphics.0.lock().unwrap();
-            if self.stream.prefix == 0
-                && self.stream.start.is_none()
-                && !buf[..count].contains(&0x1b)
-            {
-                // Keep ordinary text on the original read buffer.
-                unsafe { ct_write(state.raw.as_ptr(), buf.as_ptr(), count) };
-                return Ok(count);
+#[derive(Default)]
+struct LogicalLine {
+    text: String,
+    positions: Vec<Point>,
+}
+impl LogicalLine {
+    fn push(&mut self, line: i32, row: &[Cell]) {
+        for (x, cell) in row.iter().enumerate() {
+            append_text(&mut self.text, cell);
+            self.positions
+                .resize(self.text.len(), Point::new(Line(line), Column(x)));
+        }
+    }
+
+    fn matches<'a>(&'a self, re: &'a Regex, url: bool) -> impl Iterator<Item = Match> + 'a {
+        re.find_iter(&self.text).filter_map(move |m| {
+            let mut s = m.as_str();
+            if url {
+                s = s.trim_end_matches(['.', ',', ';', ':', '!', '?', '\'']);
+                for (left, right) in [('(', ')'), ('[', ']'), ('{', '}')] {
+                    if s.ends_with(right) && s.matches(right).count() > s.matches(left).count() {
+                        s = &s[..s.len() - 1];
+                    }
+                }
             }
-            self.stream.feed(&mut state, &buf[..count]);
+            if s.is_empty() {
+                return None;
+            }
+            Some(self.positions[m.start()]..=self.positions[m.start() + s.len() - 1])
+        })
+    }
+}
+
+impl Screen {
+    pub fn display_iter(&self) -> impl Iterator<Item = Indexed<'_>> {
+        self.cells.iter().enumerate().map(|(i, cell)| Indexed {
+            cell,
+            point: Point::new(
+                Line(self.first + (i / self.cols) as i32),
+                Column(i % self.cols),
+            ),
+        })
+    }
+
+    pub fn cell(&self, p: Point) -> Option<&Cell> {
+        if p.column.0 >= self.cols || p.line.0 < self.first {
+            return None;
         }
-        let count = self.stream.pending.len().min(buf.len());
-        buf[..count].copy_from_slice(&self.stream.pending[..count]);
-        self.stream.pending.drain(..count);
-        Ok(count)
+        self.cells
+            .get((p.line.0 - self.first) as usize * self.cols + p.column.0)
     }
-}
 
-impl OnResize for GraphicsPty {
-    fn on_resize(&mut self, size: WindowSize) {
-        self.graphics.resize(size);
-        self.inner.on_resize(size);
+    pub fn urls(&self, re: &Regex) -> Vec<Match> {
+        let mut result = vec![];
+        let mut logical = LogicalLine::default();
+        for (i, row) in self.cells.chunks(self.cols).enumerate() {
+            logical.push(self.first + i as i32, row);
+            if !row.last().unwrap().flags.contains(Flags::WRAPLINE) || i + 1 == self.rows {
+                result.extend(logical.matches(re, true));
+                logical.text.clear();
+                logical.positions.clear();
+            }
+        }
+        result
     }
-}
 
-impl EventedPty for GraphicsPty {
-    fn next_child_event(&mut self) -> Option<ChildEvent> {
-        self.inner.next_child_event()
+    fn row(&self, history: usize, line: i32) -> Vec<Cell> {
+        let mut row = Vec::with_capacity(self.cols);
+        let mut scratch = vec![GridCell::default(); self.cols];
+        self.read_row((history as i32 + line) as u32, &mut scratch, &mut row);
+        row
     }
-}
 
-impl EventedReadWrite for GraphicsPty {
-    type Reader = Self;
-    type Writer = <Pty as EventedReadWrite>::Writer;
-    fn reader(&mut self) -> &mut Self {
-        self
+    pub fn selected(&self) -> Option<Match> {
+        let s = self.selection.as_ref()?;
+        let (mut a, mut b) = (s.start, s.end);
+        if a.0 > b.0 || (a.0 == b.0 && a.1 == Side::Right) {
+            std::mem::swap(&mut a, &mut b);
+        }
+        let (mut start, mut end) = (a.0, b.0);
+        let history = self.bar().0;
+        if end.line.0 < -(history as i32) || start.line.0 >= self.rows as i32 {
+            return None;
+        }
+        start.line.0 = start.line.0.max(-(history as i32));
+        end.line.0 = end.line.0.min(self.rows as i32 - 1);
+        start.column.0 = start.column.0.min(self.cols - 1);
+        end.column.0 = end.column.0.min(self.cols - 1);
+        match s.kind {
+            SelectionType::Simple => {
+                if a == b {
+                    return None;
+                }
+                if a.1 == Side::Right {
+                    start.column.0 += 1;
+                    if start.column.0 == self.cols {
+                        start.column = Column(0);
+                        start.line.0 += 1;
+                    }
+                }
+                if b.1 == Side::Left {
+                    if end.column.0 == 0 {
+                        end.column = Column(self.cols);
+                        end.line.0 -= 1;
+                    }
+                    end.column.0 -= 1;
+                }
+            }
+            SelectionType::Lines => {
+                start.column = Column(0);
+                end.column = Column(self.cols - 1);
+                while start.line.0 > -(history as i32)
+                    && self.row(history, start.line.0 - 1)[self.cols - 1]
+                        .flags
+                        .contains(Flags::WRAPLINE)
+                {
+                    start.line.0 -= 1;
+                }
+                while end.line.0 + 1 < self.rows as i32
+                    && self.row(history, end.line.0)[self.cols - 1]
+                        .flags
+                        .contains(Flags::WRAPLINE)
+                {
+                    end.line.0 += 1;
+                }
+            }
+            SelectionType::Semantic => {
+                let word = |c: char| !c.is_whitespace() && !",│`|:\"' ()[]{}<>\t".contains(c);
+                let row = self.row(history, start.line.0);
+                if word(row[start.column.0].c) {
+                    while start.column.0 > 0 && word(row[start.column.0 - 1].c) {
+                        start.column.0 -= 1;
+                    }
+                }
+                let row = self.row(history, end.line.0);
+                if word(row[end.column.0].c) {
+                    while end.column.0 + 1 < self.cols && word(row[end.column.0 + 1].c) {
+                        end.column.0 += 1;
+                    }
+                }
+            }
+        }
+        (start <= end).then_some(start..=end)
     }
-    fn writer(&mut self) -> &mut Self::Writer {
-        self.inner.writer()
+
+    pub fn bounds_to_string(&self, start: Point, end: Point) -> String {
+        let history = self.bar().0;
+        let mut out = String::new();
+        for line in start.line.0.max(-(history as i32))..=end.line.0.min(self.rows as i32 - 1) {
+            let row = self.row(history, line);
+            let first = if line == start.line.0 {
+                start.column.0.min(self.cols - 1)
+            } else {
+                0
+            };
+            let last = if line == end.line.0 {
+                end.column.0.min(self.cols - 1)
+            } else {
+                self.cols - 1
+            };
+            let first = first.saturating_sub(usize::from(
+                row[first].flags.contains(Flags::WIDE_CHAR_SPACER),
+            ));
+            if first > last {
+                continue;
+            }
+            let old = out.len();
+            for cell in &row[first..=last] {
+                append_text(&mut out, cell);
+            }
+            if !row[last].flags.contains(Flags::WRAPLINE) {
+                out.truncate(old + out[old..].trim_end_matches(' ').len());
+                if line < end.line.0 {
+                    out.push('\n');
+                }
+            }
+        }
+        out
     }
-    unsafe fn register(
-        &mut self,
-        poll: &Arc<Poller>,
-        event: polling::Event,
-        mode: PollMode,
-    ) -> io::Result<()> {
-        unsafe { self.inner.register(poll, event, mode) }
+
+    pub fn selection_to_string(&self) -> Option<String> {
+        let range = self.selected()?;
+        let mut text = self.bounds_to_string(*range.start(), *range.end());
+        if matches!(self.selection.as_ref()?.kind, SelectionType::Lines) {
+            text.push('\n');
+        }
+        Some(text)
     }
-    fn reregister(
-        &mut self,
-        poll: &Arc<Poller>,
-        event: polling::Event,
-        mode: PollMode,
-    ) -> io::Result<()> {
-        self.inner.reregister(poll, event, mode)
+
+    pub fn select_all(&mut self) {
+        let history = self.bar().0;
+        let mut last = self.rows as i32 - 1;
+        while last > 0 && self.row(history, last).iter().all(|c| c.c == ' ') {
+            last -= 1;
+        }
+        self.selection = Some(Selection {
+            kind: SelectionType::Lines,
+            start: (Point::new(Line(-(history as i32)), Column(0)), Side::Left),
+            end: (Point::new(Line(last), Column(self.cols - 1)), Side::Right),
+        });
     }
-    fn deregister(&mut self, poll: &Arc<Poller>) -> io::Result<()> {
-        self.inner.deregister(poll)
+
+    pub fn search(&mut self, re: &Regex, forward: bool) {
+        let origin = self.selected();
+        let (history, offset) = self.bar();
+        let mut logical = LogicalLine::default();
+        let mut scratch = vec![GridCell::default(); self.cols];
+        let mut row = Vec::with_capacity(self.cols);
+        let (mut wrap, mut found) = (None, None);
+        'rows: for i in 0..history + self.rows {
+            row.clear();
+            self.read_row(i as u32, &mut scratch, &mut row);
+            logical.push(i as i32 - history as i32, &row);
+            if row[self.cols - 1].flags.contains(Flags::WRAPLINE) && i + 1 < history + self.rows {
+                continue;
+            }
+            for hit in logical.matches(re, false) {
+                if forward {
+                    if origin.as_ref().is_none_or(|old| hit.start() > old.end()) {
+                        found = Some(hit);
+                        break 'rows;
+                    }
+                    wrap.get_or_insert(hit);
+                } else if origin.as_ref().is_none_or(|old| hit.end() < old.start()) {
+                    found = Some(hit);
+                } else {
+                    wrap = Some(hit);
+                }
+            }
+            logical.text.clear();
+            logical.positions.clear();
+        }
+        if let Some(hit) = found.or(wrap) {
+            let mut s = Selection::new(SelectionType::Simple, *hit.start(), Side::Left);
+            s.update(*hit.end(), Side::Right);
+            self.selection = Some(s);
+            let line = hit.start().line.0 + offset as i32;
+            if line < 0 || line >= self.rows as i32 {
+                self.scroll_display(TerminalScroll::Delta(self.rows as i32 / 2 - line));
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cosmic::iced::keyboard::{
+        Event as KeyEvent, Key, Location, Modifiers,
+        key::{Code, Named},
+    };
+    use std::sync::Arc;
     use tokio::sync::mpsc;
+
+    fn press(code: Code, key: Key, modifiers: Modifiers, text: &str) -> KeyEvent {
+        KeyEvent::KeyPressed {
+            modified_key: key.clone(),
+            key,
+            physical_key: Physical::Code(code),
+            location: Location::Standard,
+            modifiers,
+            text: Some(text.into()),
+            repeat: false,
+        }
+    }
+
+    #[test]
+    fn kitty_keyboard_is_opt_in_per_tab() {
+        let (mut tab, _rx) = session();
+        let (mut other, _other_rx) = session();
+        let enter = press(
+            Code::Enter,
+            Key::Named(Named::Enter),
+            Modifiers::SHIFT,
+            "\r",
+        );
+        let shift_enter = Stroke::from_event(&enter).unwrap();
+        assert_eq!(tab.encode_key(shift_enter), None);
+        tab.write(b"\x1b[>1u");
+        assert_eq!(tab.encode_key(shift_enter).unwrap(), b"\x1b[13;2u");
+        assert_eq!(other.encode_key(shift_enter), None);
+        for (code, key, text, expected) in [
+            (Code::KeyI, "i", "\t", "\x1b[105;5u"),
+            (Code::KeyM, "m", "\r", "\x1b[109;5u"),
+        ] {
+            let event = press(code, Key::Character(key.into()), Modifiers::CTRL, text);
+            assert_eq!(
+                tab.encode_key(Stroke::from_event(&event).unwrap()).unwrap(),
+                expected.as_bytes()
+            );
+        }
+        let mut a = press(
+            Code::KeyA,
+            Key::Character("a".into()),
+            Modifiers::SHIFT,
+            "A",
+        );
+        if let KeyEvent::KeyPressed { modified_key, .. } = &mut a {
+            *modified_key = Key::Character("A".into());
+        }
+        let shifted = Stroke::from_event(&a).unwrap();
+        assert_eq!(tab.encode_key(shifted).unwrap(), b"A");
+        tab.write(b"\x1b[>31u");
+        assert_eq!(tab.encode_key(shifted).unwrap(), b"\x1b[97:65;2;65u");
+        tab.write(b"\x1b[<u");
+        assert_eq!(tab.encode_key(shifted).unwrap(), b"A");
+        tab.write(b"\x1b[<u");
+        assert_eq!(tab.encode_key(shift_enter), None);
+    }
+
+    #[test]
+    fn kitty_reports_repeats_and_only_matching_releases() {
+        let (mut tab, _rx) = session();
+        let key = Key::Character("a".into());
+        let mut event = press(Code::KeyA, key.clone(), Modifiers::empty(), "a");
+        let up = KeyEvent::KeyReleased {
+            modified_key: key.clone(),
+            key,
+            physical_key: Physical::Code(Code::KeyA),
+            location: Location::Standard,
+            modifiers: Modifiers::empty(),
+        };
+        let release = Stroke::from_event(&up).unwrap();
+        tab.write(b"\x1b[>11u");
+        assert!(tab.encode_key(release).unwrap().is_empty());
+        assert_eq!(
+            tab.encode_key(Stroke::from_event(&event).unwrap()).unwrap(),
+            b"\x1b[97u"
+        );
+        if let KeyEvent::KeyPressed { repeat, .. } = &mut event {
+            *repeat = true;
+        }
+        let repeated = Stroke::from_event(&event).unwrap();
+        assert_eq!(tab.encode_key(repeated).unwrap(), b"\x1b[97;1:2u");
+        assert_eq!(tab.encode_key(release).unwrap(), b"\x1b[97;1:3u");
+        tab.encode_key(repeated);
+        tab.reset_keys();
+        assert!(tab.encode_key(release).unwrap().is_empty());
+        tab.encode_key(repeated);
+        tab.write(b"\x1b[<u");
+        tab.write(b"\x1b[>11u");
+        assert!(tab.encode_key(release).unwrap().is_empty());
+    }
 
     const SIZE: Size = Size {
         width: 80,
@@ -366,74 +929,169 @@ mod tests {
         cell_width: 8.,
         cell_height: 16.,
     };
-    const VIEW: Rectangle = Rectangle {
-        x: 0.,
-        y: 0.,
-        width: 80.,
-        height: 64.,
-    };
 
-    fn session() -> (Graphics, mpsc::UnboundedReceiver<(u64, Event)>) {
+    fn session() -> (Screen, mpsc::UnboundedReceiver<(u64, Event)>) {
         let (tx, rx) = mpsc::unbounded_channel();
         (
-            Graphics::new(SIZE.into(), EventProxy::new(1, tx, Arc::default())).unwrap(),
+            Screen::new(
+                SIZE.into(),
+                EventProxy::new(1, tx, Arc::default()),
+                1000,
+                &Colors::default(),
+            )
+            .unwrap(),
             rx,
         )
     }
 
     #[test]
-    fn replies_to_split_queries_without_echoing_other_terminal_responses() {
-        let (g, mut rx) = session();
-        let mut stream = Stream::default();
-        let input = b"hello\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c";
-        for byte in input {
-            stream.feed(&mut g.0.lock().unwrap(), &[*byte]);
+    fn replies_to_split_queries_once() {
+        let (mut g, mut rx) = session();
+        for byte in b"hello\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c\x1b[6n" {
+            g.write(&[*byte]);
         }
-        assert_eq!(stream.pending, input);
-        assert!(matches!(rx.try_recv(), Ok((1, Event::PtyWrite(s))) if s == "\x1b_Gi=31;OK\x1b\\"));
-        assert!(rx.try_recv().is_err());
+        let mut reply = String::new();
+        while let Ok((1, Event::PtyWrite(s))) = rx.try_recv() {
+            reply.push_str(&s);
+        }
+        assert_eq!(reply, "\x1b_Gi=31;OK\x1b\\\x1b[?62;22c\x1b[1;6R");
     }
 
     #[test]
-    fn image_tracks_scrollback_and_survives_alternate_screen() {
-        let (g, _rx) = session();
-        let mut stream = Stream::default();
-        let mut write = |bytes: &[u8]| stream.feed(&mut g.0.lock().unwrap(), bytes);
-        let frame = |offset| g.frame(SIZE, offset, VIEW);
-        write(b"\x1b[3;4H\x1b_Ga=T,f=24,i=3,s=1,v=1,c=2,r=1;/wAA\x1b\\");
-        let initial = frame(0);
+    fn images_scroll_with_text_and_survive_alternate_screen() {
+        let (mut g, _rx) = session();
+        g.write(b"\x1b[3;1Habc\x1b_Ga=T,f=24,i=3,s=1,v=1,c=2,r=1;/wAA\x1b\\");
+        let initial = g.refresh(SIZE);
         let (_, image, bounds, _) = &initial.0[0];
         assert_eq!(
             (bounds.x, bounds.y, bounds.width, bounds.height),
             (24., 32., 16., 16.)
         );
         assert!(matches!(image, Handle::Rgba {pixels, ..} if pixels.as_ref() == [255,0,0,255]));
-        write(b"\x1b[4;1H\n");
-        assert_eq!(frame(0).0[0].2.y, 16.);
-        assert_eq!(frame(1).0[0].2.y, 32.);
-        assert_eq!(frame(0).0[0].1.id(), image.id());
-        write(b"\x1b[?1049h");
-        assert!(frame(0).0.is_empty());
-        write(b"\x1b[?1049l");
-        assert_eq!(frame(0).0.len(), 1);
-        write(b"\x1b_Ga=d,d=I,i=3\x1b\\");
-        assert!(frame(0).0.is_empty());
+        g.write(b"\x1b[4;1H\n");
+        assert_eq!(g.refresh(SIZE).0[0].2.y, 16.);
+        assert_eq!(g.cells[10].c, 'a');
+        g.scroll_display(TerminalScroll::Delta(1));
+        assert_eq!(g.refresh(SIZE).0[0].2.y, 32.);
+        assert_eq!(g.cells[20].c, 'a');
+        g.scroll_display(TerminalScroll::Bottom);
+        assert_eq!(g.refresh(SIZE).0[0].1.id(), image.id());
+        g.write(b"\x1b[?1049h");
+        assert!(g.refresh(SIZE).0.is_empty());
+        assert!(g.mode().contains(TermMode::ALT_SCREEN));
+        g.write(b"\x1b[?1049l");
+        assert_eq!(g.refresh(SIZE).0.len(), 1);
+        g.write(b"\x1b_Ga=d,d=I,i=3\x1b\\");
+        assert!(g.refresh(SIZE).0.is_empty());
     }
 
     #[test]
-    fn chunked_rgba_moves_text_cursor_only_after_final_chunk() {
-        let (g, _rx) = session();
-        let mut stream = Stream::default();
-        let first = b"\x1b_Ga=T,f=32,i=5,s=1,v=1,c=2,r=2,m=1;/wAA\x1b\\";
-        stream.feed(&mut g.0.lock().unwrap(), first);
-        assert_eq!(stream.pending, first);
-        assert!(g.frame(SIZE, 0, VIEW).0.is_empty());
-        stream.feed(&mut g.0.lock().unwrap(), b"\x1b_Gm=0;/w==\x1b\\text");
-        assert_eq!(g.frame(SIZE, 0, VIEW).0.len(), 1);
-        assert!(
-            stream.pending.ends_with(b"\x1b[2;3Htext"),
-            "{:?}",
-            stream.pending
+    fn chunked_rgba_advances_cursor_once() {
+        let (mut g, _rx) = session();
+        g.write(b"\x1b_Ga=T,f=32,i=5,s=1,v=1,c=2,r=2,m=1;/wAA\x1b\\");
+        assert!(g.refresh(SIZE).0.is_empty());
+        assert_eq!(g.cursor.point, Point::default());
+        g.write(b"\x1b_Gm=0;/w==\x1b\\text");
+        assert_eq!(g.refresh(SIZE).0.len(), 1);
+        assert_eq!(g.cells[12].c, 't');
+        assert_eq!(g.cursor.point, Point::new(Line(1), Column(6)));
+    }
+
+    #[test]
+    fn styled_unicode_and_hyperlinks() {
+        let (mut g, _) = session();
+        g.write("\x1b[1;3;4;38;2;12;23;34;44m好e\u{301}\x1b[0m\x1b]8;;https://example.org\x1b\\link\x1b]8;;\x1b\\".as_bytes());
+        g.refresh(SIZE);
+        let first = &g.cells[0];
+        assert_eq!(first.c, '好');
+        assert_eq!(
+            first.fg,
+            Color::Spec(Rgb {
+                r: 12,
+                g: 23,
+                b: 34
+            })
         );
+        assert_eq!(first.bg, Color::Indexed(4));
+        assert!(
+            first
+                .flags
+                .contains(Flags::WIDE_CHAR | Flags::BOLD | Flags::ITALIC | Flags::UNDERLINE)
+        );
+        assert!(g.cells[1].flags.contains(Flags::WIDE_CHAR_SPACER));
+        assert_eq!(g.cells[2].zerowidth(), Some(&['\u{301}'][..]));
+        assert_eq!(g.cells[3].hyperlink(), Some("https://example.org"));
+    }
+
+    #[test]
+    fn scrollback_search_selection_and_clear() {
+        let (mut g, _) = session();
+        g.write(b"abcdefghijkl\r\nline2\r\nline3\r\nline4\r\nline5");
+        assert_eq!(g.bar(), (2, 0));
+        g.search(&Regex::new("ijkl").unwrap(), true);
+        assert_eq!(g.selection_to_string().as_deref(), Some("ijkl"));
+        assert_eq!(g.bar().1, 2);
+        g.select_all();
+        assert_eq!(
+            g.selection_to_string().as_deref(),
+            Some("abcdefghijkl\nline2\nline3\nline4\nline5\n")
+        );
+        g.clear_history();
+        assert_eq!(g.bar(), (0, 0));
+    }
+
+    #[test]
+    fn reflow_and_selection_keep_wide_text_and_wrapped_links() {
+        let (mut g, _) = session();
+        g.write("猫 https://example.org/a".as_bytes());
+        let pattern = Regex::new(r"https://\S+").unwrap();
+        for width in [80, 160, 64] {
+            let size = Size { width, ..SIZE };
+            assert!(g.resize(size.into()));
+            g.refresh(size);
+            let links = g.urls(&pattern);
+            assert_eq!(links.len(), 1);
+            let url = &links[0];
+            assert_eq!(
+                g.bounds_to_string(*url.start(), *url.end()),
+                "https://example.org/a"
+            );
+            g.select_all();
+            assert_eq!(
+                g.selection_to_string().unwrap(),
+                "猫 https://example.org/a\n"
+            );
+        }
+    }
+
+    #[test]
+    fn word_and_reverse_selections() {
+        let (mut g, _) = session();
+        g.write(b"one two");
+        let p = |col| Point::new(Line(0), Column(col));
+        g.selection = Some(Selection::new(SelectionType::Semantic, p(5), Side::Left));
+        assert_eq!(g.selection_to_string().as_deref(), Some("two"));
+        let mut selection = Selection::new(SelectionType::Simple, p(6), Side::Right);
+        selection.update(p(2), Side::Right);
+        g.selection = Some(selection);
+        assert_eq!(g.selection_to_string().as_deref(), Some(" two"));
+    }
+
+    #[test]
+    fn terminal_modes_and_tab_titles() {
+        let (mut g, mut rx) = session();
+        g.write(b"\x1b]2;build logs\x07\x1b[?1h\x1b[?1004h\x1b[?1006h\x1b[?2004h\x1b[?25l");
+        assert!(matches!(rx.try_recv(),Ok((1,Event::Title(s))) if s=="build logs"));
+        assert!(g.mode().contains(
+            TermMode::APP_CURSOR
+                | TermMode::FOCUS_IN_OUT
+                | TermMode::SGR_MOUSE
+                | TermMode::BRACKETED_PASTE
+        ));
+        g.refresh(SIZE);
+        assert_eq!(g.cursor.shape, CursorShape::Hidden);
+        g.write(b"\x1b[?25h\x1b[5 q");
+        g.refresh(SIZE);
+        assert_eq!(g.cursor.shape, CursorShape::Beam);
     }
 }

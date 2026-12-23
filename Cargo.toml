@@ -7,8 +7,12 @@ license = "GPL-3.0-only"
 rust-version = "1.93"
 
 [dependencies]
-polling = { version = "3", optional = true }
-alacritty_terminal = "0.26.0"
+polling = "3"
+bitflags = "2"
+parking_lot = "0.12"
+rustix = { version = "1", features = ["fs", "process", "stdio", "termios"] }
+rustix-openpty = "0.2"
+vte = { version = "0.15", features = ["ansi"] }
 hex_color = { version = "3", features = ["serde"] }
 indexmap = "2"
 log = "0.4"
@@ -65,11 +69,12 @@ x11rb = "0.13"
 fork = "0.12"
 
 [build-dependencies]
-cc = { version = "1", optional = true }
+cc = "1"
 xdgen = "0.1"
 
 [features]
-ghostty-graphics = ["dep:cc", "dep:polling", "wgpu"]
+# Compatibility with build commands from the graphics prototype.
+ghostty-graphics = ["wgpu"]
 default = ["dbus-config", "wgpu", "wayland", "password_manager"]
 dbus-config = ["libcosmic/dbus-config"]
 wgpu = ["libcosmic/wgpu", "cosmic-files/wgpu"]

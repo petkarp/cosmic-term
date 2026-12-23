@@ -1,9 +1,7 @@
-use alacritty_terminal::{
-    term::color::Colors,
-    vte::ansi::{NamedColor, Rgb},
-};
+use crate::screen::Colors;
 use hex_color::HexColor;
 use std::{collections::HashMap, fs};
+use vte::ansi::{NamedColor, Rgb};
 
 use crate::config::{
     COSMIC_THEME_DARK, COSMIC_THEME_LIGHT, ColorScheme, ColorSchemeAnsi, ColorSchemeKind,
@@ -264,7 +262,7 @@ pub fn export() {
         // Ensure conversion to and from ColorScheme matches original theme
         {
             let theme_conv = Colors::from(&color_scheme);
-            for i in 0..alacritty_terminal::term::color::COUNT {
+            for i in 0..crate::screen::COLOR_COUNT {
                 assert_eq!(theme[i], theme_conv[i]);
             }
         }

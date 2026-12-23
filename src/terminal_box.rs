@@ -1,12 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use alacritty_terminal::{
-    grid::Dimensions,
-    index::{Column as TermColumn, Point as TermPoint, Side as TermSide},
-    selection::{Selection, SelectionType},
-    term::{TermMode, cell::Flags},
-    vte::ansi::{CursorShape, NamedColor},
-};
+use crate::ghostty::{Selection, SelectionType};
+use crate::screen::{Column as TermColumn, Flags, Point as TermPoint, Side as TermSide, TermMode};
 use cosmic::{
     Renderer,
     cosmic_theme::palette::{WithAlpha, blend::Compose},
@@ -45,6 +40,7 @@ use std::{
     sync::Mutex,
     time::{Duration, Instant},
 };
+use vte::ansi::{CursorShape, NamedColor};
 
 use crate::{Action, Terminal, TerminalScroll, menu::MenuState, terminal::Metadata};
 
@@ -256,14 +252,16 @@ where
         let view_position = layout.position() + [self.padding.left, self.padding.top].into();
 
         // Draw cursor
-        let cursor = terminal.term.lock().renderable_content().cursor;
+        let cursor = terminal.term.lock().cursor;
         let mut col = cursor.point.column.0;
         let line = cursor.point.line.0;
         let width = terminal.size().cell_width;
         let mut cursor_position = Vector::<f32>::ZERO;
         let mut line_height = 0.0;
         terminal.with_buffer(|buffer| {
-            let layout = buffer.layout_runs().nth(line as usize).unwrap();
+            let Some(layout) = buffer.layout_runs().nth(line as usize) else {
+                return;
+            };
             for glyph in layout.glyphs {
                 cursor_position.x += glyph.w;
                 let ch_width = if glyph.w > width { 2 } else { 1 };
@@ -507,17 +505,7 @@ where
             );
         }
 
-        #[cfg(feature = "ghostty-graphics")]
-        let graphics = {
-            let offset = terminal.term.lock().grid().display_offset();
-            let frame = terminal.graphics.frame(
-                terminal.size(),
-                offset,
-                Rectangle::new(view_position, Size::new(view_w as f32, view_h as f32)),
-            );
-            frame.draw(renderer, 0);
-            frame
-        };
+        terminal.graphics.draw(renderer, view_position, 0);
 
         // Render cell backgrounds that do not match default
         terminal.with_buffer(|buffer| {
@@ -736,8 +724,7 @@ where
             }
         });
 
-        #[cfg(feature = "ghostty-graphics")]
-        graphics.draw(renderer, 1);
+        terminal.graphics.draw(renderer, view_position, 1);
         renderer.fill_raw(Raw {
             buffer: terminal.buffer_weak(),
             position: view_position,
@@ -745,8 +732,7 @@ where
             clip_bounds: Rectangle::new(view_position, Size::new(view_w as f32, view_h as f32)),
         });
 
-        #[cfg(feature = "ghostty-graphics")]
-        graphics.draw(renderer, 2);
+        terminal.graphics.draw(renderer, view_position, 2);
 
         // Draw scrollbar
         if let Some((start, end)) = terminal.scrollbar() {
@@ -825,8 +811,8 @@ where
         // Draw cursor (only when not scrolled, as cursor is at bottom of active area)
         {
             let term = terminal.term.lock();
-            let display_offset = term.grid().display_offset();
-            let cursor = term.renderable_content().cursor;
+            let display_offset = term.bar().1;
+            let cursor = term.cursor;
             drop(term);
 
             // Skip drawing cursor when scrolled - the cursor is below the visible viewport
@@ -835,7 +821,8 @@ where
             } else {
                 let col = cursor.point.column.0;
                 let line = cursor.point.line.0;
-                let color = terminal.term.lock().colors()[NamedColor::Cursor]
+                let color = cursor
+                    .color
                     .or(terminal.colors()[NamedColor::Cursor])
                     .map(|rgb| Color::from_rgb8(rgb.r, rgb.g, rgb.b))
                     .unwrap_or(Color::WHITE); // TODO default color from theme?
@@ -917,6 +904,39 @@ where
         let mut terminal = self.terminal.lock().unwrap();
         let buffer_size = terminal.with_buffer(|buffer| buffer.size());
 
+        if state.is_focused
+            && let Event::Keyboard(event) = event
+            && let Some(stroke) = crate::keyboard::Stroke::from_event(event)
+        {
+            if !stroke.release {
+                if self.key_binds.keys().any(|binding| {
+                    binding.matches(stroke.modifiers, stroke.key, Some(&stroke.physical))
+                }) {
+                    shell.capture_event();
+                    return;
+                }
+                if matches!(stroke.key, Key::Named(Named::Escape))
+                    && terminal.term.lock().selection.take().is_some()
+                {
+                    terminal.update();
+                    shell.capture_event();
+                    return;
+                }
+            }
+            let encoded = terminal.term.lock().encode_key(stroke);
+            if let Some(bytes) = encoded {
+                if !bytes.is_empty() {
+                    if stroke.release {
+                        terminal.input_no_scroll(bytes);
+                    } else {
+                        terminal.input_scroll(bytes);
+                    }
+                }
+                shell.capture_event();
+                return;
+            }
+        }
+
         let is_app_cursor = terminal.term.lock().mode().contains(TermMode::APP_CURSOR);
         let is_mouse_mode = terminal.term.lock().mode().intersects(TermMode::MOUSE_MODE);
         match event {
@@ -951,6 +971,7 @@ where
                 }
                 cosmic::iced::window::Event::Unfocused => {
                     state.is_focused = false;
+                    terminal.term.lock().reset_keys();
                     state.autoscroll.stop();
                     if let Some(on_window_unfocused) = &self.on_window_unfocused {
                         shell.publish(on_window_unfocused());
@@ -960,19 +981,11 @@ where
             },
             Event::Keyboard(KeyEvent::KeyPressed {
                 key: Key::Named(named),
-                physical_key,
                 modified_key: Key::Named(modified_named),
                 modifiers,
                 text,
                 ..
             }) if state.is_focused && named == modified_named => {
-                for key_bind in self.key_binds.keys() {
-                    if key_bind.matches(*modifiers, &Key::Named(*named), Some(physical_key)) {
-                        shell.capture_event();
-                        return;
-                    }
-                }
-
                 let mod_no = calculate_modifier_number(state);
                 let escape_code = match named {
                     Named::Insert => csi("2", "~", mod_no),
@@ -1077,16 +1090,7 @@ where
                         shell.capture_event();
                     }
                     Named::Escape => {
-                        //Escape with any modifier will cancel selection
-                        let had_selection = {
-                            let mut term = terminal.term.lock();
-                            term.selection.take().is_some()
-                        };
-                        if had_selection {
-                            terminal.update();
-                        } else {
-                            terminal.input_scroll(format!("{}{}", alt_prefix, "\x1B").into_bytes());
-                        }
+                        terminal.input_scroll(format!("{}{}", alt_prefix, "\x1B").into_bytes());
                         shell.capture_event();
                     }
 
@@ -1152,18 +1156,9 @@ where
             Event::Keyboard(KeyEvent::KeyPressed {
                 text,
                 modifiers,
-                key,
-                physical_key,
                 modified_key,
                 ..
             }) if state.is_focused => {
-                for key_bind in self.key_binds.keys() {
-                    if key_bind.matches(*modifiers, key, Some(physical_key)) {
-                        shell.capture_event();
-
-                        return;
-                    }
-                }
                 let character = text
                     .as_ref()
                     .and_then(|c| c.chars().next())
@@ -1637,7 +1632,7 @@ fn get_hyperlink(
     location: TermPoint,
 ) -> Option<String> {
     if let Some(link) = osc8_hyperlink_at(terminal, location) {
-        return Some(link.uri().to_string());
+        return Some(link);
     }
     if let Some(match_) = terminal
         .regex_matches
@@ -1655,21 +1650,17 @@ fn get_hyperlink_id(
     terminal: &std::sync::MutexGuard<'_, Terminal>,
     location: TermPoint,
 ) -> Option<String> {
-    osc8_hyperlink_at(terminal, location).map(|link| link.id().to_string())
+    osc8_hyperlink_at(terminal, location)
 }
 
 fn osc8_hyperlink_at(
     terminal: &std::sync::MutexGuard<'_, Terminal>,
     location: TermPoint,
-) -> Option<alacritty_terminal::term::cell::Hyperlink> {
+) -> Option<String> {
     let term = terminal.term.lock();
-    if location.line >= term.screen_lines() || location.column.0 >= term.columns() {
-        return None;
-    }
-    let grid = term.grid();
-    let cell = &grid[location];
+    let cell = term.cell(location)?;
     if let Some(link) = cell.hyperlink() {
-        return Some(link);
+        return Some(link.to_owned());
     }
     if cell
         .flags
@@ -1677,7 +1668,7 @@ fn osc8_hyperlink_at(
         && location.column.0 > 0
     {
         let left = TermPoint::new(location.line, TermColumn(location.column.0 - 1));
-        return grid[left].hyperlink();
+        return term.cell(left)?.hyperlink().map(str::to_owned);
     }
     None
 }

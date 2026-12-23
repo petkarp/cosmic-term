@@ -2,7 +2,6 @@ use std::{env, fs, path::PathBuf};
 use xdgen::{App, Context, FluentString};
 
 fn main() {
-    #[cfg(feature = "ghostty-graphics")]
     {
         println!("cargo:rerun-if-env-changed=GHOSTTY_VT_PREFIX");
         let prefix = env::var_os("GHOSTTY_VT_PREFIX")

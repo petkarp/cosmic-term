@@ -9,6 +9,7 @@ Build-Depends:
     pkg-config,
     rust-all,
     libxkbcommon-dev,
+    libpng-dev,
 Standards-Version: 4.6.2
 Homepage: https://github.com/pop-os/cosmic-term
 

@@ -23,4 +23,4 @@ the empty final frame. The small binary stream between the two programs
 is specific to this fixture.
 
 This does not test a PTY, interactive applications, PNG decoding, text
-compositing, or tab state. The terminal still uses alacritty_terminal.
+compositing, or tab state. Run `cargo test --locked` for the terminal integration tests.

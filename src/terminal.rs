@@ -1,20 +1,10 @@
-use alacritty_terminal::{
-    Term,
-    event::{Event, EventListener, Notify, OnResize, WindowSize},
-    event_loop::{EventLoop, Msg, Notifier},
-    grid::Dimensions,
-    index::{Boundary, Column, Direction, Line, Point, Side},
-    selection::{Selection, SelectionType},
-    sync::FairMutex,
-    term::{
-        Config, TermDamage, TermMode,
-        cell::Flags,
-        color::{self, Colors},
-        search::RegexSearch,
-        viewport_to_point,
-    },
-    tty::{self, Options},
-    vte::ansi::{Color, CursorShape, NamedColor, Rgb},
+use crate::{
+    ghostty::{Frame, Match, Screen},
+    pty::Notifier,
+};
+use crate::{
+    pty::{self as tty, Options, WindowSize},
+    screen::{COLOR_COUNT, Colors, Column, Flags, Line, Point, TermMode},
 };
 use cosmic::{
     iced::{advanced::graphics::text::font_system, mouse::ScrollDelta},
@@ -24,6 +14,8 @@ use cosmic_text::{
     Attrs, AttrsList, Buffer, BufferLine, CacheKeyFlags, Family, LineEnding, Shaping, Weight, Wrap,
 };
 use indexmap::IndexSet;
+use parking_lot::FairMutex;
+use regex::Regex as RegexSearch;
 use std::{
     borrow::Cow,
     collections::HashMap,
@@ -36,8 +28,20 @@ use std::{
     time::Instant,
 };
 use tokio::sync::mpsc;
+use vte::ansi::{Color, CursorShape, NamedColor, Rgb};
 
-pub use alacritty_terminal::grid::Scroll as TerminalScroll;
+pub use crate::screen::Scroll as TerminalScroll;
+
+#[derive(Clone, Debug)]
+pub enum Event {
+    Wakeup,
+    Exit,
+    Bell,
+    Title(String),
+    ResetTitle,
+    PtyWrite(String),
+    ClipboardStore(String),
+}
 
 use crate::{
     config::{ColorSchemeKind, Config as AppConfig, ProfileId},
@@ -49,12 +53,6 @@ use crate::{
 /// Duplicated from alacritty
 pub const MIN_CURSOR_CONTRAST: f64 = 1.5;
 
-/// Maximum number of linewraps followed outside of the viewport during search highlighting.
-/// Duplicated from you guessed it.
-/// A regex expression can start or end outside the visible screen. Therefore, without this constant, some regular expressions would not match at the top and bottom.
-pub const MAX_SEARCH_LINES: usize = 100;
-
-/// https://github.com/alacritty/alacritty/blob/4a7728bf7fac06a35f27f6c4f31e0d9214e5152b/alacritty/src/config/ui_config.rs#L36-L39
 fn url_regex_search() -> RegexSearch {
     let url_regex = "(ipfs:|ipns:|magnet:|mailto:|gemini://|gopher://|https://|http://|news:|file:|git://|ssh:|ftp://)\
                          [^\u{0000}-\u{001F}\u{007F}-\u{009F}<>\"\\s{-}\\^⟨⟩`]+";
@@ -69,16 +67,12 @@ pub struct Size {
     pub cell_height: f32,
 }
 
-impl Dimensions for Size {
-    fn total_lines(&self) -> usize {
-        self.screen_lines()
-    }
-
-    fn screen_lines(&self) -> usize {
+impl Size {
+    pub fn screen_lines(&self) -> usize {
         ((self.height as f32) / self.cell_height).floor() as usize
     }
 
-    fn columns(&self) -> usize {
+    pub fn columns(&self) -> usize {
         ((self.width as f32) / self.cell_width).floor() as usize
     }
 }
@@ -105,28 +99,20 @@ impl EventProxy {
     ) -> Self {
         Self(session, tx, wakeup)
     }
-}
 
-impl EventListener for EventProxy {
-    fn send_event(&self, event: Event) {
-        if matches!(&event, Event::Wakeup | Event::MouseCursorDirty)
-            && self.2.swap(true, Ordering::AcqRel)
-        {
+    pub fn send_event(&self, event: Event) {
+        if matches!(&event, Event::Wakeup) && self.2.swap(true, Ordering::AcqRel) {
             return;
         }
-        // icat uses the end of the DA1 response as a barrier after querying
-        // Kitty. Report ANSI color (22) so clients requiring parameters see it.
-        #[cfg(feature = "ghostty-graphics")]
-        let event = match event {
-            Event::PtyWrite(s) if s == "\x1b[?6c" => Event::PtyWrite("\x1b[?6;22c".into()),
-            other => other,
-        };
         //TODO: handle error
         let _ = self.1.send((self.0, event));
     }
 }
 
 fn as_bright(mut color: Color) -> Color {
+    if let Color::Indexed(i @ 0..=7) = color {
+        return Color::Indexed(i + 8);
+    }
     if let Color::Named(named) = color {
         color = Color::Named(named.to_bright());
     }
@@ -134,6 +120,14 @@ fn as_bright(mut color: Color) -> Color {
 }
 
 fn as_dim(mut color: Color) -> Color {
+    if let Color::Indexed(i @ 0..=7) = color {
+        use NamedColor::*;
+        return Color::Named(
+            [
+                DimBlack, DimRed, DimGreen, DimYellow, DimBlue, DimMagenta, DimCyan, DimWhite,
+            ][i as usize],
+        );
+    }
     if let Color::Named(named) = color {
         color = Color::Named(named.to_dim());
     }
@@ -349,17 +343,16 @@ impl Metadata {
 }
 
 pub struct Terminal {
-    #[cfg(feature = "ghostty-graphics")]
-    pub graphics: crate::ghostty::Graphics,
+    pub graphics: Frame,
     pub context_menu: Option<MenuState>,
     pub metadata_set: IndexSet<Metadata>,
     pub needs_update: bool,
     pub profile_id_opt: Option<ProfileId>,
     pub tab_title_override: Option<String>,
-    pub term: Arc<FairMutex<Term<EventProxy>>>,
+    pub term: Arc<FairMutex<Screen>>,
     pub url_regex_search: RegexSearch,
-    pub regex_matches: Vec<alacritty_terminal::term::search::Match>,
-    pub active_regex_match: Option<alacritty_terminal::term::search::Match>,
+    pub regex_matches: Vec<Match>,
+    pub active_regex_match: Option<Match>,
     pub active_hyperlink_id: Option<String>,
     bold_font_weight: Weight,
     buffer: Arc<Buffer>,
@@ -384,7 +377,6 @@ impl Terminal {
     pub fn new(
         session: u64,
         event_tx: mpsc::UnboundedSender<(u64, Event)>,
-        config: Config,
         options: Options,
         app_config: &AppConfig,
         colors: Colors,
@@ -437,32 +429,17 @@ impl Terminal {
         };
         let wakeup_pending = Arc::new(AtomicBool::new(false));
         let event_proxy = EventProxy::new(session, event_tx, wakeup_pending.clone());
-        let term = Arc::new(FairMutex::new(Term::new(
-            config,
-            &size,
+        let term = Arc::new(FairMutex::new(Screen::new(
+            size.into(),
             event_proxy.clone(),
-        )));
-
-        let window_id = 0;
-        let pty = tty::new(&options, size.into(), window_id)?;
-        #[cfg(not(windows))]
-        let shell_pid = Some(pty.child().id());
-        #[cfg(windows)]
-        let shell_pid = pty.child_watcher().pid().map(|pid| pid.get());
-
-        #[cfg(feature = "ghostty-graphics")]
-        let graphics = crate::ghostty::Graphics::new(size.into(), event_proxy.clone())?;
-        #[cfg(feature = "ghostty-graphics")]
-        let pty = crate::ghostty::GraphicsPty::new(pty, graphics.clone());
-
-        let pty_event_loop =
-            EventLoop::new(term.clone(), event_proxy, pty, options.drain_on_exit, false)?;
-        let notifier = Notifier(pty_event_loop.channel());
-        let _pty_join_handle = pty_event_loop.spawn();
-
+            100_000,
+            &colors,
+        )?));
+        let pty = tty::open(&options, size.into())?;
+        let shell_pid = Some(pty.child.id());
+        let notifier = crate::pty::spawn(pty, term.clone(), event_proxy, options.drain_on_exit)?;
         Ok(Self {
-            #[cfg(feature = "ghostty-graphics")]
-            graphics,
+            graphics: Frame::default(),
             active_regex_match: None,
             active_hyperlink_id: None,
             url_regex_search: url_regex_search(),
@@ -509,19 +486,6 @@ impl Terminal {
         &self.colors
     }
 
-    pub fn effective_color(&self, index: usize) -> Rgb {
-        if index == NamedColor::Background as usize {
-            self.colors[index].unwrap_or_else(|| {
-                // Allow using an unset background
-                let [r, g, b, _] =
-                    cosmic_text::Color(WINDOW_BG_COLOR.load(Ordering::SeqCst)).as_rgba();
-                Rgb { r, g, b }
-            })
-        } else {
-            self.colors[index].unwrap_or_default()
-        }
-    }
-
     pub fn default_attrs(&self) -> &Attrs<'static> {
         &self.default_attrs
     }
@@ -543,6 +507,9 @@ impl Terminal {
         self.is_focused = is_focused;
 
         if focus_changed {
+            if !is_focused {
+                self.term.lock().reset_keys();
+            }
             let report_focus = self.term.lock().mode().contains(TermMode::FOCUS_IN_OUT);
             if report_focus {
                 const FOCUS_IN: &[u8] = b"\x1b[I";
@@ -614,14 +581,17 @@ impl Terminal {
             let instant = Instant::now();
 
             // Clamp dimensions to ensure at least 1 row and 1 column,
-            // preventing index-out-of-bounds panics in alacritty_terminal.
+            // Ghostty requires nonzero dimensions.
             let min_width = self.size.cell_width.ceil() as u32;
             let min_height = self.size.cell_height.ceil() as u32;
             self.size.width = width.max(min_width);
             self.size.height = height.max(min_height);
 
-            self.notifier.on_resize(self.size.into());
-            self.term.lock().resize(self.size);
+            if self.term.lock().resize(self.size.into()) {
+                self.notifier.on_resize(self.size.into());
+            } else {
+                log::warn!("Ghostty could not resize the terminal");
+            }
 
             self.with_buffer_mut(|buffer| {
                 buffer.set_size(Some(width as f32), Some(height as f32));
@@ -639,130 +609,40 @@ impl Terminal {
 
     pub fn scroll_to(&self, ratio: f32) {
         let mut term = self.term.lock();
-        let grid = term.grid();
-        let total = grid.history_size() + grid.screen_lines();
-        let old_display_offset = grid.display_offset() as i32;
-        let new_display_offset =
-            ((total as f32) * (1.0 - ratio)) as i32 - grid.screen_lines() as i32;
-        term.scroll_display(TerminalScroll::Delta(
-            new_display_offset - old_display_offset,
-        ));
+        let (history, offset) = term.bar();
+        let rows = self.size.screen_lines();
+        let target = (((history + rows) as f32 * (1. - ratio)) as usize).saturating_sub(rows);
+        term.scroll_display(TerminalScroll::Delta(target as i32 - offset as i32));
     }
 
     pub fn scrollbar(&self) -> Option<(f32, f32)> {
-        let term = self.term.lock();
-        let grid = term.grid();
-        if grid.history_size() > 0 {
-            let total = grid.history_size() + grid.screen_lines();
-            let start = total - grid.display_offset() - grid.screen_lines();
-            let end = total - grid.display_offset();
-            Some((
-                (start as f32) / (total as f32),
-                (end as f32) / (total as f32),
-            ))
-        } else {
-            None
-        }
+        let (history, offset) = self.term.lock().bar();
+        let rows = self.size.screen_lines();
+        let total = (history + rows) as f32;
+        let start = history - offset;
+        (history > 0).then(|| (start as f32 / total, (start + rows) as f32 / total))
     }
 
     pub fn search(&mut self, value: &str, forwards: bool) {
-        //TODO: set max lines, run in thread?
-        {
-            let mut term = self.term.lock();
-
-            if self.search_value != value {
-                match RegexSearch::new(value) {
-                    Ok(search_regex) => {
-                        self.search_regex_opt = Some(search_regex);
-                        self.search_value = value.to_string();
-                        term.selection = None;
-                    }
-                    Err(err) => {
-                        log::warn!("failed to parse regex {:?}: {}", value, err);
-                        return;
-                    }
-                }
-            }
-
-            let Some(search_regex) = &mut self.search_regex_opt else {
+        if self.search_value != value {
+            let Ok(re) = regex::RegexBuilder::new(value)
+                .case_insensitive(!value.chars().any(char::is_uppercase))
+                .build()
+            else {
                 return;
             };
-
-            // Determine search origin
-            let grid = term.grid();
-            let search_origin = match term
-                .selection
-                .as_ref()
-                .and_then(|selection| selection.to_range(&term))
-            {
-                Some(range) => {
-                    //TODO: determine correct search_origin, along with side below
-                    if forwards {
-                        range.end.add(grid, Boundary::Grid, 1)
-                    } else {
-                        range.start.sub(grid, Boundary::Grid, 1)
-                    }
-                }
-                None => {
-                    if forwards {
-                        Point::new(Line(-(grid.history_size() as i32)), Column(0))
-                    } else {
-                        Point::new(
-                            Line(grid.screen_lines() as i32 - 1),
-                            Column(grid.columns() - 1),
-                        )
-                    }
-                }
-            };
-
-            // Find next search match
-            if let Some(search_match) = term.search_next(
-                search_regex,
-                search_origin,
-                if forwards {
-                    Direction::Right
-                } else {
-                    Direction::Left
-                },
-                //TODO: determine correct side, along with search_origin above
-                if forwards { Side::Left } else { Side::Right },
-                None,
-            ) {
-                // Scroll to match
-                if forwards {
-                    term.scroll_to_point(*search_match.end());
-                } else {
-                    term.scroll_to_point(*search_match.start());
-                }
-
-                // Set selection to match
-                let mut selection =
-                    Selection::new(SelectionType::Simple, *search_match.start(), Side::Left);
-                selection.update(*search_match.end(), Side::Right);
-                term.selection = Some(selection);
-            }
+            self.search_value = value.to_owned();
+            self.search_regex_opt = Some(re);
+            self.term.lock().selection = None;
         }
-
+        if let Some(re) = &self.search_regex_opt {
+            self.term.lock().search(re, forwards);
+        }
         self.update();
     }
 
     pub fn select_all(&mut self) {
-        {
-            let mut term = self.term.lock();
-            let grid = term.grid();
-            let start = Point::new(Line(-(grid.history_size() as i32)), Column(0));
-            let mut end_line = grid.bottommost_line();
-            while end_line.0 > 0 {
-                if !grid[end_line].is_clear() {
-                    break;
-                }
-                end_line.0 -= 1;
-            }
-            let end = Point::new(end_line, Column(grid.columns() - 1));
-            let mut selection = Selection::new(SelectionType::Lines, start, Side::Left);
-            selection.update(end, Side::Right);
-            term.selection = Some(selection);
-        }
+        self.term.lock().select_all();
         self.update();
     }
 
@@ -816,13 +696,14 @@ impl Terminal {
             themes.get(&config.syntax_theme(color_scheme_kind, self.profile_id_opt))
         {
             let mut changed = false;
-            for i in 0..color::COUNT {
+            for i in 0..COLOR_COUNT {
                 if self.colors[i] != colors[i] {
                     self.colors[i] = colors[i];
                     changed = true;
                 }
             }
             if changed {
+                self.term.lock().set_colors(&self.colors);
                 update = true;
             }
         }
@@ -914,25 +795,10 @@ impl Terminal {
             let mut attrs_list = AttrsList::new(&self.default_attrs);
             {
                 let mut term = self.term.lock();
-                //TODO: use damage?
-                match term.damage() {
-                    TermDamage::Full => {}
-                    TermDamage::Partial(_damage_lines) => {}
-                }
-                term.reset_damage();
-
-                self.regex_matches.clear();
-                {
-                    let mut regex_matches: Vec<_> =
-                        visible_regex_match_iter(&term, &mut self.url_regex_search).collect();
-                    self.regex_matches
-                        .extend(regex_matches.drain(..).flat_map(|rm| -> Vec<_> {
-                            HintPostProcessor::new(&term, &mut self.url_regex_search, rm).collect()
-                        }));
-                }
-
-                let grid = term.grid();
-                for indexed in grid.display_iter() {
+                self.graphics = term.refresh(self.size);
+                self.regex_matches = term.urls(&self.url_regex_search);
+                let selection = term.selected();
+                for indexed in term.display_iter() {
                     if indexed.point.line != last_point.unwrap_or(indexed.point).line {
                         while line_i >= buffer.lines.len() {
                             buffer.lines.push(BufferLine::new(
@@ -966,7 +832,6 @@ impl Terminal {
                     }
 
                     let start = text.len();
-                    // Tab skip/stop is handled by alacritty_terminal
                     text.push(match indexed.cell.c {
                         '\t' => ' ',
                         c => c,
@@ -1005,18 +870,15 @@ impl Terminal {
                     }
 
                     // Change color if cursor
-                    if indexed.point == grid.cursor.point
-                        && term.renderable_content().cursor.shape == CursorShape::Block
+                    if indexed.point == term.cursor.point
+                        && term.cursor.shape == CursorShape::Block
                         && self.is_focused
                     {
                         //Use specific cursor color if requested
-                        if term.colors()[NamedColor::Cursor].is_some() {
+                        if let Some(cursor) = term.cursor.color.or(self.colors[NamedColor::Cursor])
+                        {
                             fg = bg;
-                            bg = convert_color(term.colors(), Color::Named(NamedColor::Cursor));
-                        } else if self.colors[NamedColor::Cursor].is_some() {
-                            //Use specific theme cursor color if exists
-                            fg = bg;
-                            bg = convert_color(&self.colors, Color::Named(NamedColor::Cursor));
+                            bg = convert_color(&self.colors, Color::Spec(cursor));
                         } else {
                             mem::swap(&mut fg, &mut bg);
                         }
@@ -1038,11 +900,10 @@ impl Terminal {
                     }
 
                     // Change color if selected
-                    if let Some(selection) = &term.selection
-                        && let Some(range) = selection.to_range(&term)
-                        && range.contains(indexed.point)
+                    if selection
+                        .as_ref()
+                        .is_some_and(|range| range.contains(&indexed.point))
                     {
-                        //TODO: better handling of selection
                         mem::swap(&mut fg, &mut bg);
                     }
 
@@ -1051,7 +912,7 @@ impl Terminal {
 
                     let underline_color = indexed
                         .cell
-                        .underline_color()
+                        .underline
                         .map(|c| convert_color(&self.colors, c))
                         .unwrap_or(fg);
 
@@ -1066,19 +927,20 @@ impl Terminal {
                         let mut matches_active = indexed
                             .cell
                             .hyperlink()
-                            .is_some_and(|link| link.id() == active_id);
+                            .is_some_and(|link| link == active_id);
                         if !matches_active
                             && indexed.cell.flags.intersects(
                                 Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER,
                             )
                             && indexed.point.column.0 > 0
                         {
-                            matches_active = grid[Point::new(
-                                indexed.point.line,
-                                Column(indexed.point.column.0 - 1),
-                            )]
-                            .hyperlink()
-                            .is_some_and(|link| link.id() == active_id);
+                            matches_active = term
+                                .cell(Point::new(
+                                    indexed.point.line,
+                                    Column(indexed.point.column.0 - 1),
+                                ))
+                                .and_then(|cell| cell.hyperlink())
+                                .is_some_and(|link| link == active_id);
                         }
                         if matches_active {
                             flags |= Flags::UNDERLINE;
@@ -1146,7 +1008,7 @@ impl Terminal {
 
     pub fn viewport_to_point(&self, point: Point<usize>) -> Point {
         let term = self.term.lock();
-        viewport_to_point(term.grid().display_offset(), point)
+        Point::new(Line(point.line as i32 - term.bar().1 as i32), point.column)
     }
 
     pub fn report_mouse(
@@ -1226,185 +1088,6 @@ impl Terminal {
         }
     }
 }
-/// Iterate over all visible regex matches.
-/// This includes the screen +- 100 lines (MAX_SEARCH_LINES).
-/// display/hint.rs
-pub fn visible_regex_match_iter<'a, T>(
-    term: &'a Term<T>,
-    regex: &'a mut RegexSearch,
-) -> impl Iterator<Item = alacritty_terminal::term::search::Match> + 'a {
-    let viewport_start = Line(-(term.grid().display_offset() as i32));
-    let viewport_end = viewport_start + term.bottommost_line();
-    let mut start = term.line_search_left(Point::new(viewport_start, Column(0)));
-    let mut end = term.line_search_right(Point::new(viewport_end, Column(0)));
-    start.line = start.line.max(viewport_start - MAX_SEARCH_LINES);
-    end.line = end.line.min(viewport_end + MAX_SEARCH_LINES);
-
-    alacritty_terminal::term::search::RegexIter::new(start, end, Direction::Right, term, regex)
-        .skip_while(move |rm| rm.end().line < viewport_start)
-        .take_while(move |rm| rm.start().line <= viewport_end)
-}
-/** Copy of <https://github.com/alacritty/alacritty/blob/4a7728bf7fac06a35f27f6c4f31e0d9214e5152b/alacritty/src/display/hint.rs#L433C1-L572C1> */
-/// Iterator over all post-processed matches inside an existing hint match.
-struct HintPostProcessor<'a, T> {
-    /// Regex search DFAs.
-    regex: &'a mut RegexSearch,
-
-    /// Terminal reference.
-    term: &'a Term<T>,
-
-    /// Next hint match in the iterator.
-    next_match: Option<alacritty_terminal::term::search::Match>,
-
-    /// Start point for the next search.
-    start: Point,
-
-    /// End point for the hint match iterator.
-    end: Point,
-}
-
-impl<'a, T> HintPostProcessor<'a, T> {
-    /// Create a new iterator for an unprocessed match.
-    fn new(
-        term: &'a Term<T>,
-        regex: &'a mut RegexSearch,
-        regex_match: alacritty_terminal::term::search::Match,
-    ) -> Self {
-        let mut post_processor = Self {
-            next_match: None,
-            start: *regex_match.start(),
-            end: *regex_match.end(),
-            term,
-            regex,
-        };
-
-        // Post-process the first hint match.
-        post_processor.next_processed_match(regex_match);
-
-        post_processor
-    }
-
-    /// Apply some hint post processing heuristics.
-    ///
-    /// This will check the end of the hint and make it shorter if certain characters are determined
-    /// to be unlikely to be intentionally part of the hint.
-    ///
-    /// This is most useful for identifying URLs appropriately.
-    fn hint_post_processing(
-        &self,
-        regex_match: &alacritty_terminal::term::search::Match,
-    ) -> Option<alacritty_terminal::term::search::Match> {
-        let mut iter = self.term.grid().iter_from(*regex_match.start());
-
-        let mut c = iter.cell().c;
-
-        // Truncate uneven number of brackets.
-        let end = *regex_match.end();
-        let mut open_parents = 0;
-        let mut open_brackets = 0;
-        loop {
-            match c {
-                '(' => open_parents += 1,
-                '[' => open_brackets += 1,
-                ')' => {
-                    if open_parents == 0 {
-                        alacritty_terminal::grid::BidirectionalIterator::prev(&mut iter);
-                        break;
-                    } else {
-                        open_parents -= 1;
-                    }
-                }
-                ']' => {
-                    if open_brackets == 0 {
-                        alacritty_terminal::grid::BidirectionalIterator::prev(&mut iter);
-                        break;
-                    } else {
-                        open_brackets -= 1;
-                    }
-                }
-                _ => (),
-            }
-
-            if iter.point() == end {
-                break;
-            }
-
-            match iter.next() {
-                Some(indexed) => c = indexed.cell.c,
-                None => break,
-            }
-        }
-
-        // Truncate trailing characters which are likely to be delimiters.
-        let start = *regex_match.start();
-        while iter.point() != start {
-            if !matches!(c, '.' | ',' | ':' | ';' | '?' | '!' | '(' | '[' | '\'') {
-                break;
-            }
-
-            match alacritty_terminal::grid::BidirectionalIterator::prev(&mut iter) {
-                Some(indexed) => c = indexed.cell.c,
-                None => break,
-            }
-        }
-
-        if start > iter.point() {
-            None
-        } else {
-            Some(start..=iter.point())
-        }
-    }
-
-    /// Loop over submatches until a non-empty post-processed match is found.
-    fn next_processed_match(&mut self, mut regex_match: alacritty_terminal::term::search::Match) {
-        self.next_match = loop {
-            if let Some(next_match) = self.hint_post_processing(&regex_match) {
-                self.start = next_match.end().add(self.term, Boundary::Grid, 1);
-                break Some(next_match);
-            }
-
-            self.start = regex_match.start().add(self.term, Boundary::Grid, 1);
-            if self.start > self.end {
-                return;
-            }
-
-            match self
-                .term
-                .regex_search_right(self.regex, self.start, self.end)
-            {
-                Some(rm) => regex_match = rm,
-                None => return,
-            }
-        };
-    }
-}
-
-impl<'a, T> Iterator for HintPostProcessor<'a, T> {
-    type Item = alacritty_terminal::term::search::Match;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let next_match = self.next_match.take()?;
-
-        if self.start <= self.end
-            && let Some(rm) = self
-                .term
-                .regex_search_right(self.regex, self.start, self.end)
-        {
-            self.next_processed_match(rm);
-        }
-
-        Some(next_match)
-    }
-}
-
-impl Drop for Terminal {
-    fn drop(&mut self) {
-        // Ensure shutdown on terminal drop
-        if let Err(err) = self.notifier.0.send(Msg::Shutdown) {
-            log::warn!("Failed to send shutdown message on dropped terminal: {err}");
-        }
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -1434,13 +1117,14 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn round_trip_preserves_terminal_and_routes_events_to_new_tab() {
-        let (tx, _rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::unbounded_channel();
         let terminal = Terminal::new(
             2,
             tx,
-            Config::default(),
             Options {
-                shell: Some(tty::Shell::new("/bin/cat".into(), vec![])),
+                shell: Some(tty::Shell::new("/bin/sh".into(), vec!["-c".into(),
+                    r#"read -r word; printf '\033]2;detached\007\033_Ga=T,f=24,i=3,s=1,v=1,c=2,r=1,q=2;/wAA\033\\'; read -r done"#.into()
+                ])),
                 ..Default::default()
             },
             &AppConfig::default(),
@@ -1472,6 +1156,31 @@ mod tests {
             (target, detached.active().unwrap().active())
         );
 
+        // Exercise the real transport after moving the running session.
+        handle.lock().unwrap().input_no_scroll(b"hello\n".to_vec());
+        let until = Instant::now() + std::time::Duration::from_secs(5);
+        let mut got_title = false;
+        loop {
+            while let Ok((session, event)) = rx.try_recv() {
+                assert_eq!(session, 2);
+                if matches!(event,Event::Title(ref title) if title=="detached") {
+                    got_title = true;
+                }
+            }
+            let ready = {
+                let mut terminal = handle.lock().unwrap();
+                terminal.update();
+                got_title && !terminal.graphics.is_empty()
+            };
+            if ready {
+                break;
+            }
+            assert!(
+                Instant::now() < until,
+                "missing title or image in detached tab"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         assert_eq!(detached.move_active_to(Some(&mut main), origin), Some(true));
         assert!(detached.sessions.is_empty());
         let tabs = main.active().unwrap();
@@ -1483,5 +1192,20 @@ mod tests {
             tabs.data::<TerminalHandle>(moved).unwrap(),
             &handle
         ));
+        let mut terminal = handle.lock().unwrap();
+        terminal.update();
+        assert!(!terminal.graphics.is_empty());
+        terminal.input_no_scroll(b"done\n".to_vec());
+        let until = Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if let Ok((2, Event::Exit)) = rx.try_recv() {
+                break;
+            }
+            assert!(
+                Instant::now() < until,
+                "missing shell exit after reattaching"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 }
