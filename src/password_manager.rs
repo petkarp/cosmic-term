@@ -42,10 +42,8 @@ struct InputState {
 pub struct PasswordManager {
     input_state: Option<PasswordInputState>,
     pub password_list: Vec<String>,
-    //Which pane we should paste to, ie. which pane had focus when the
-    //password manager was opened. Just to be sure it doesn't change under
-    //our feet.
-    pub pane: Option<widget::pane_grid::Pane>,
+    // A session can change windows while a password is being fetched.
+    pub session: Option<u64>,
     pub expanded_entry: Option<String>,
 }
 
@@ -54,7 +52,7 @@ impl PasswordManager {
         Self {
             input_state: None,
             password_list: Default::default(),
-            pane: None,
+            session: None,
             expanded_entry: None,
         }
     }
@@ -139,22 +137,22 @@ impl PasswordManager {
     pub fn clear(&mut self) {
         self.input_state = None;
         self.password_list.clear();
-        self.pane = None;
+        self.session = None;
         self.expanded_entry = None;
     }
 
     pub fn fetch_and_paste(&self, identifier: String) -> Task<cosmic::Action<Message>> {
-        if let Some(pane) = self.pane {
+        if let Some(session) = self.session {
             cosmic::task::future(async move {
                 match store::get_password(identifier.clone()).await {
-                    Ok(password) => Message::PasswordPaste(password, pane),
+                    Ok(password) => Message::PasswordPaste(password, session),
                     Err(err) => Message::PasswordManager(PasswordManagerMessage::Error(format!(
                         "Failed to fetch password {identifier}: {err}"
                     ))),
                 }
             })
         } else {
-            log::error!("No active pane set for password manager to use");
+            log::error!("No active session set for password manager to use");
             Task::none()
         }
     }

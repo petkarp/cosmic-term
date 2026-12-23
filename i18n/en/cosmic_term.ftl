@@ -107,6 +107,8 @@ find-next = Find next
 ## File
 file = File
 new-tab = New tab
+detach-tab = Detach tab
+attach-tab = Reattach tab
 new-window = New window
 profile = Profile
 menu-profiles = Profiles...

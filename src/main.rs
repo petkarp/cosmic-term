@@ -69,7 +69,7 @@ mod localize;
 use menu::menu_bar;
 mod menu;
 
-use terminal::{Terminal, TerminalPaneGrid, TerminalScroll};
+use terminal::{Terminal, TerminalHandle, TerminalPaneGrid, TerminalScroll};
 mod terminal;
 
 use terminal_box::terminal_box;
@@ -83,6 +83,8 @@ mod password_manager;
 mod terminal_theme;
 
 mod dnd;
+mod tab_drag;
+use tab_drag::DragEvent as TabDrag;
 
 use clap_lex::RawArgs;
 
@@ -280,6 +282,8 @@ pub enum Action {
     TabActivate6,
     TabActivate7,
     TabActivate8,
+    TabDetach,
+    TabAttach(window::Id),
     TabClose,
     TabNew,
     TabNewNoProfile,
@@ -335,6 +339,8 @@ impl Action {
             Self::TabActivate6 => Message::TabActivateJump(6),
             Self::TabActivate7 => Message::TabActivateJump(7),
             Self::TabActivate8 => Message::TabActivateJump(8),
+            Self::TabDetach => Message::TabDetach,
+            Self::TabAttach(id) => Message::TabAttach(*id),
             Self::TabClose => Message::TabClose(entity_opt),
             Self::TabNew => Message::TabNew,
             Self::TabNewNoProfile => Message::TabNewNoProfile,
@@ -417,7 +423,7 @@ pub enum Message {
     #[cfg(feature = "password_manager")]
     PasswordManager(password_manager::PasswordManagerMessage),
     #[cfg(feature = "password_manager")]
-    PasswordPaste(secstr::SecUtf8, pane_grid::Pane),
+    PasswordPaste(secstr::SecUtf8, u64),
     Paste(Option<segmented_button::Entity>),
     PastePrimary(Option<segmented_button::Entity>),
     PasteValue(Option<segmented_button::Entity>, String),
@@ -452,8 +458,23 @@ pub enum Message {
     TabPrev,
     TabMoveLeft,
     TabMoveRight,
+    TabDetach,
+    TabAttach(window::Id),
+    TabDrag(TabDrag),
+    WindowOpened,
+    WindowRawId(u64),
+    WindowScale(f32),
+    TabMenu(Pane, segmented_button::Entity),
+    TabSelect(Pane, segmented_button::Entity),
+    TabCloseIn(Pane, segmented_button::Entity),
+    MoveTab(u64, Option<tab_drag::Target>),
+    WindowClosed(window::Id),
+    WindowDrag(window::Id),
+    RefreshTitle,
+    InWindow(window::Id, Box<Message>),
+    SessionEvent(u64, TermEvent),
     TermEvent(pane_grid::Pane, segmented_button::Entity, TermEvent),
-    TermEventTx(mpsc::UnboundedSender<(pane_grid::Pane, segmented_button::Entity, TermEvent)>),
+    TermEventTx(mpsc::UnboundedSender<(u64, TermEvent)>),
     ToggleFullscreen,
     ToggleContextPage(ContextPage),
     UpdateDefaultProfile((bool, ProfileId)),
@@ -512,12 +533,12 @@ pub struct App {
     themes: HashMap<(String, ColorSchemeKind), TermColors>,
     context_page: ContextPage,
     dialog_opt: Option<Dialog<Message>>,
-    terminal_ids: HashMap<pane_grid::Pane, widget::Id>,
-    find: bool,
-    find_search_id: widget::Id,
-    find_search_value: String,
-    term_event_tx_opt:
-        Option<mpsc::UnboundedSender<(pane_grid::Pane, segmented_button::Entity, TermEvent)>>,
+    other_windows: HashMap<window::Id, TerminalPaneGrid>,
+    next_session: u64,
+    dragged_session: Option<u64>,
+    drag_pointer: Option<(window::Id, iced::Point)>,
+    pointer_tracker: tab_drag::PointerTracker,
+    term_event_tx_opt: Option<mpsc::UnboundedSender<(u64, TermEvent)>>,
     startup_options: Option<tty::Options>,
     term_config: term::Config,
     color_scheme_errors: Vec<String>,
@@ -539,6 +560,120 @@ pub struct App {
 }
 
 impl App {
+    // Run the existing pane and tab actions in their originating window.
+    // Scope asynchronous replies too, even if keyboard focus has since changed.
+    fn update_window(&mut self, id: window::Id, message: Message) -> Task<Message> {
+        if id == self.pane_model.id
+            || matches!(message, Message::TabDrag(_) | Message::TabAttach(_))
+        {
+            return self.update(message);
+        }
+        let Some(grid) = self.other_windows.get_mut(&id) else {
+            return Task::none();
+        };
+        std::mem::swap(&mut self.pane_model, grid);
+        let open_drawer = matches!(message, Message::ToggleContextPage(_));
+        let mut task = self.update(message);
+        if open_drawer && let Some(main) = self.core.main_window_id() {
+            task = Task::batch([task, window::gain_focus(main)]);
+        }
+        std::mem::swap(
+            &mut self.pane_model,
+            self.other_windows.get_mut(&id).unwrap(),
+        );
+        task.map(move |action| match action {
+            cosmic::Action::App(Message::InWindow(..)) => action,
+            cosmic::Action::App(message) => action::app(Message::InWindow(id, Box::new(message))),
+            other => other,
+        })
+    }
+
+    fn tab_drag(&mut self, event: TabDrag) -> Task<Message> {
+        if let TabDrag::Start(session) = event {
+            self.dragged_session = Some(session);
+            self.drag_pointer = None;
+            if !tab_drag::native() {
+                self.pointer_tracker.connect();
+            }
+            return Task::none();
+        }
+        if let TabDrag::Hover(position) = event {
+            if self.dragged_session.is_some() {
+                self.drag_pointer = position;
+            }
+            return Task::none();
+        }
+        if let TabDrag::Track = event {
+            if let Some((source, _, _)) = self
+                .dragged_session
+                .and_then(|session| self.session_location(session))
+            {
+                let windows = std::iter::once(&self.pane_model).chain(self.other_windows.values());
+                self.drag_pointer = self
+                    .pointer_tracker
+                    .pointer_window(windows, source, iced::Point::ORIGIN)
+                    .map(|(grid, point)| (grid.id, point));
+            } else {
+                self.dragged_session = None;
+                self.drag_pointer = None;
+            }
+            return Task::none();
+        }
+        let pointer = self.drag_pointer.take();
+        let Some(session) = self.dragged_session.take() else {
+            return Task::none();
+        };
+        let Some((source, pane, _)) = self.session_location(session) else {
+            return Task::none();
+        };
+        let id = source.id;
+        let target = match event {
+            TabDrag::Drop(window, dest, entity) => {
+                // In the same strip the native bar emits its own precise reorder event.
+                if window == id && dest == pane {
+                    return Task::none();
+                }
+                pointer
+                    .and_then(|(id, point)| {
+                        let grid = std::iter::once(&self.pane_model)
+                            .chain(self.other_windows.values())
+                            .find(|grid| grid.id == id)?;
+                        tab_drag::target_at(grid, point)
+                    })
+                    .filter(|&(id, pane, anchor, _)| (id, pane, anchor) == (window, dest, entity))
+                    .or(Some((window, dest, entity, InsertPosition::After)))
+            }
+            TabDrag::Release(point) => {
+                let windows = std::iter::once(&self.pane_model).chain(self.other_windows.values());
+                self.pointer_tracker
+                    .pointer_window(windows, source, point)
+                    .and_then(|(grid, point)| tab_drag::target_at(grid, point))
+            }
+            TabDrag::Outside => None,
+            _ => return Task::none(),
+        };
+        self.update_window(id, Message::MoveTab(session, target))
+    }
+
+    fn session_location(
+        &self,
+        session: u64,
+    ) -> Option<(&TerminalPaneGrid, Pane, segmented_button::Entity)> {
+        std::iter::once(&self.pane_model)
+            .chain(self.other_windows.values())
+            .find_map(|grid| {
+                grid.sessions
+                    .get(&session)
+                    .map(|&(pane, entity)| (grid, pane, entity))
+            })
+    }
+
+    fn all_tabs(&self) -> impl Iterator<Item = &segmented_button::SingleSelectModel> {
+        std::iter::once(&self.pane_model)
+            .chain(self.other_windows.values())
+            .flat_map(|grid| grid.panes.panes.values())
+    }
+
     fn theme_names(&self, color_scheme_kind: ColorSchemeKind) -> &Vec<String> {
         match color_scheme_kind {
             ColorSchemeKind::Dark => &self.theme_names_dark,
@@ -592,9 +727,9 @@ impl App {
     }
 
     fn reset_terminal_panes_zoom(&mut self) {
-        for (_pane, tab_model) in self.pane_model.panes.iter() {
+        for tab_model in self.all_tabs() {
             for entity in tab_model.iter() {
-                if let Some(terminal) = tab_model.data::<Mutex<Terminal>>(entity) {
+                if let Some(terminal) = tab_model.data::<TerminalHandle>(entity) {
                     let mut terminal = terminal.lock().unwrap();
                     terminal.set_zoom_adj(0);
                 }
@@ -606,7 +741,7 @@ impl App {
         if let Some(tab_model) = self.pane_model.active() {
             for entity in tab_model.iter() {
                 if tab_model.is_active(entity)
-                    && let Some(terminal) = tab_model.data::<Mutex<Terminal>>(entity)
+                    && let Some(terminal) = tab_model.data::<TerminalHandle>(entity)
                 {
                     terminal.lock().unwrap().set_zoom_adj(0);
                 }
@@ -675,9 +810,9 @@ impl App {
 
         // Set config of all tabs
         let color_scheme_kind = self.config.color_scheme_kind(&theme);
-        for (_pane, tab_model) in self.pane_model.panes.iter() {
+        for tab_model in self.all_tabs() {
             for entity in tab_model.iter() {
-                if let Some(terminal) = tab_model.data::<Mutex<Terminal>>(entity) {
+                if let Some(terminal) = tab_model.data::<TerminalHandle>(entity) {
                     let mut terminal = terminal.lock().unwrap();
                     terminal.set_config(&self.config, color_scheme_kind, &self.themes);
                 }
@@ -699,7 +834,7 @@ impl App {
         if let Some(tab_model) = self.pane_model.active() {
             for entity in tab_model.iter() {
                 if tab_model.is_active(entity)
-                    && let Some(terminal) = tab_model.data::<Mutex<Terminal>>(entity)
+                    && let Some(terminal) = tab_model.data::<TerminalHandle>(entity)
                 {
                     let mut terminal = terminal.lock().unwrap();
                     let current_zoom_adj = terminal.zoom_adj();
@@ -749,10 +884,14 @@ impl App {
         Task::none()
     }
 
+    fn context_visible(&self) -> bool {
+        self.core.main_window_id() == Some(self.pane_model.id) && self.core.show_context()
+    }
+
     fn update_focus(&self) -> Task<Message> {
-        if self.find {
-            widget::text_input::focus(self.find_search_id.clone())
-        } else if self.core.show_context() {
+        if self.pane_model.find {
+            widget::text_input::focus(self.pane_model.find_search_id.clone())
+        } else if self.context_visible() {
             // Right now we only care about the KeyboardShortcuts context page, so we use a simple if.
             // In the future if we are to care about other conext pages, we could switch this to a match
             // statement instead to be cleaner.
@@ -764,7 +903,11 @@ impl App {
             }
 
             Task::none()
-        } else if let Some(terminal_id) = self.terminal_ids.get(&self.pane_model.focused()).cloned()
+        } else if let Some(terminal_id) = self
+            .pane_model
+            .terminal_ids
+            .get(&self.pane_model.focused())
+            .cloned()
         {
             widget::text_input::focus(terminal_id)
         } else {
@@ -774,35 +917,30 @@ impl App {
 
     // Call this any time the tab changes
     fn update_title(&mut self, pane: Option<pane_grid::Pane>) -> Task<Message> {
-        let pane = pane.unwrap_or(self.pane_model.focused());
-        if let Some(tab_model) = self.pane_model.panes.get(pane) {
-            let (header_title, window_title) = match tab_model.text(tab_model.active()) {
-                Some(tab_title) => (
-                    tab_title.to_string(),
-                    format!("{tab_title} — {}", fl!("cosmic-terminal")),
-                ),
-                None => (String::new(), fl!("cosmic-terminal")),
-            };
-            self.set_header_title(header_title);
-            Task::batch([
-                if let Some(window_id) = self.core.main_window_id() {
-                    self.set_window_title(window_title, window_id)
-                } else {
-                    Task::none()
-                },
-                self.update_focus(),
-            ])
-        } else {
-            log::error!("Failed to get the specific pane");
-            Task::batch([
-                if let Some(window_id) = self.core.main_window_id() {
-                    self.set_window_title(fl!("cosmic-terminal"), window_id)
-                } else {
-                    Task::none()
-                },
-                self.update_focus(),
-            ])
+        Task::batch([self.refresh_title(pane), self.update_focus()])
+    }
+
+    // Background shells may change the title without gaining keyboard focus.
+    fn refresh_title(&mut self, pane: Option<pane_grid::Pane>) -> Task<Message> {
+        let grid = &self.pane_model;
+        if pane.is_some_and(|p| p != grid.focused()) {
+            return Task::none();
         }
+        let title = grid
+            .active()
+            .and_then(|tabs| tabs.text(tabs.active()))
+            .unwrap_or_default()
+            .to_owned();
+        let id = grid.id;
+        if self.core.main_window_id() == Some(id) {
+            self.set_header_title(title.clone());
+        }
+        let window_title = if title.is_empty() {
+            fl!("cosmic-terminal")
+        } else {
+            format!("{title} — {}", fl!("cosmic-terminal"))
+        };
+        self.set_window_title(window_title, id)
     }
 
     fn set_curr_font_weights_and_stretches(&mut self) {
@@ -1530,7 +1668,7 @@ impl App {
     fn active_terminal_working_directory(&self) -> Option<PathBuf> {
         let tab_model = self.pane_model.active()?;
         let entity = tab_model.active();
-        let terminal = tab_model.data::<Mutex<Terminal>>(entity)?;
+        let terminal = tab_model.data::<TerminalHandle>(entity)?;
         let terminal = terminal.lock().unwrap();
         terminal.working_directory()
     }
@@ -1616,9 +1754,10 @@ impl App {
                                 .closable()
                                 .activate()
                                 .id();
+                            self.next_session += 1;
+                            let session = self.next_session;
                             match Terminal::new(
-                                current_pane,
-                                entity,
+                                session,
                                 term_event_tx.clone(),
                                 self.term_config.clone(),
                                 options,
@@ -1633,8 +1772,13 @@ impl App {
                                         color_scheme_kind,
                                         &self.themes,
                                     );
-                                    tab_model
-                                        .data_set::<Mutex<Terminal>>(entity, Mutex::new(terminal));
+                                    tab_model.data_set::<TerminalHandle>(
+                                        entity,
+                                        Rc::new(Mutex::new(terminal)),
+                                    );
+                                    self.pane_model
+                                        .sessions
+                                        .insert(session, (current_pane, entity));
                                 }
                                 Err(err) if profile_id_opt.is_some() => {
                                     // Create a tab without a profile if the selected
@@ -1806,9 +1950,7 @@ impl Application for App {
             zoom_steps.push(zoom_step);
         }
 
-        let pane_model = TerminalPaneGrid::new(segmented_button::ModelBuilder::default().build());
-        let mut terminal_ids = HashMap::new();
-        terminal_ids.insert(pane_model.focused(), widget::Id::unique());
+        let pane_model = TerminalPaneGrid::new(core.main_window_id().unwrap());
 
         let about = About::default()
             .name(fl!("cosmic-terminal"))
@@ -1854,10 +1996,11 @@ impl Application for App {
             themes: HashMap::new(),
             context_page: ContextPage::Settings,
             dialog_opt: None,
-            terminal_ids,
-            find: false,
-            find_search_id: widget::Id::unique(),
-            find_search_value: String::new(),
+            other_windows: HashMap::new(),
+            next_session: 0,
+            dragged_session: None,
+            drag_pointer: None,
+            pointer_tracker: Default::default(),
             startup_options: flags.startup_options,
             term_config: flags.term_config,
             term_event_tx_opt: None,
@@ -1887,6 +2030,14 @@ impl Application for App {
 
     //TODO: currently the first escape unfocuses, and the second calls this function
     fn on_escape(&mut self) -> Task<Message> {
+        if self.dragged_session.take().is_some() {
+            return Task::none();
+        }
+        if let Some(id) = self.core.focused_window()
+            && self.other_windows.contains_key(&id)
+        {
+            return self.update_window(id, Message::Find(false));
+        }
         if self.core.show_context() {
             // Handle keyboard shortcut page escape
             if let ContextPage::KeyboardShortcuts = self.context_page {
@@ -1902,10 +2053,10 @@ impl Application for App {
             }
 
             return self.update(Message::ToggleContextPage(self.context_page));
-        } else if self.find {
+        } else if self.pane_model.find {
             // Close find if open
-            self.find = false;
-            self.find_search_value.clear();
+            self.pane_model.find = false;
+            self.pane_model.find_search_value.clear();
         }
 
         // Focus correct widget
@@ -1948,6 +2099,149 @@ impl Application for App {
             };
         }
         match message {
+            Message::InWindow(id, message) => return self.update_window(id, *message),
+            Message::SessionEvent(session, event) => {
+                if let Some((grid, pane, entity)) = self.session_location(session) {
+                    return self.update_window(grid.id, Message::TermEvent(pane, entity, event));
+                }
+            }
+            Message::TabDrag(event) => return self.tab_drag(event),
+            Message::WindowOpened => {
+                let id = self.pane_model.id;
+                return Task::batch([
+                    window::raw_id::<Message>(id).map(|id| action::app(Message::WindowRawId(id))),
+                    window::scale_factor(id).map(|scale| action::app(Message::WindowScale(scale))),
+                ]);
+            }
+            Message::WindowRawId(id) => self.pane_model.raw_id = Some(id),
+            Message::WindowScale(scale) => self.pane_model.scale = scale,
+            Message::TabMenu(pane, entity) => {
+                self.pane_model.set_focus(pane);
+                self.pane_model.active_mut().unwrap().activate(entity);
+                return self.refresh_title(None);
+            }
+            Message::TabSelect(pane, entity) => {
+                self.pane_model.set_focus(pane);
+                return self.update(Message::TabActivate(entity));
+            }
+            Message::TabCloseIn(pane, entity) => {
+                self.pane_model.set_focus(pane);
+                return self.update(Message::TabClose(Some(entity)));
+            }
+            Message::MoveTab(session, target) => {
+                let Some(&(pane, entity)) = self.pane_model.sessions.get(&session) else {
+                    return Task::none();
+                };
+                self.pane_model.set_focus(pane);
+                self.pane_model.active_mut().unwrap().activate(entity);
+                let Some((id, dest, anchor, side)) = target else {
+                    return self.update(Message::TabDetach);
+                };
+                if id == self.pane_model.id {
+                    if pane != dest && self.pane_model.move_active_to(None, dest).is_none() {
+                        return Task::none();
+                    }
+                    let tabs = self.pane_model.active_mut().unwrap();
+                    tabs.reorder(tabs.active(), anchor, side);
+                    return self.update_title(None);
+                }
+                let Some(grid) = self.other_windows.values_mut().find(|grid| grid.id == id) else {
+                    return Task::none();
+                };
+                let Some(empty) = self.pane_model.move_active_to(Some(grid), dest) else {
+                    return Task::none();
+                };
+                let tabs = grid.active_mut().unwrap();
+                tabs.reorder(tabs.active(), anchor, side);
+                let source = if empty {
+                    window::close(self.pane_model.id)
+                } else {
+                    self.update_title(None)
+                };
+                return Task::batch([
+                    source,
+                    window::gain_focus(id),
+                    cosmic::task::message(action::app(Message::InWindow(
+                        id,
+                        Box::new(Message::RefreshTitle),
+                    ))),
+                ]);
+            }
+            Message::RefreshTitle => return self.refresh_title(None),
+            Message::WindowDrag(id) => return window::drag(id),
+            Message::WindowClosed(id) => {
+                if id == self.pane_model.id {
+                    // Promote a surviving window before libcosmic exits on main window close.
+                    if let Some(&next) = self.other_windows.keys().next() {
+                        self.pane_model = self.other_windows.remove(&next).unwrap();
+                        self.core.set_main_window_id(Some(next));
+                        return self.update_title(None);
+                    }
+                } else {
+                    self.other_windows.remove(&id);
+                }
+            }
+            Message::TabDetach => {
+                if !self.pane_model.can_detach() {
+                    return Task::none();
+                }
+                let (id, open) = window::open(window::Settings {
+                    decorations: false,
+                    transparent: true,
+                    min_size: Some(iced::Size::new(360., 180.)),
+                    #[cfg(target_os = "linux")]
+                    platform_specific: window::settings::PlatformSpecific {
+                        application_id: Self::APP_ID.to_owned(),
+                        ..Default::default()
+                    },
+                    exit_on_close_request: true,
+                    ..Default::default()
+                });
+                let mut grid = TerminalPaneGrid::new(id);
+                grid.origin = Some((self.pane_model.id, self.pane_model.focused()));
+                let target = grid.focused();
+                if self
+                    .pane_model
+                    .move_active_to(Some(&mut grid), target)
+                    .is_none()
+                {
+                    return Task::none();
+                }
+                self.other_windows.insert(id, grid);
+                return Task::batch([
+                    self.update_title(None),
+                    open.map(|id| {
+                        action::app(Message::InWindow(id, Box::new(Message::RefreshTitle)))
+                    }),
+                ]);
+            }
+            Message::TabAttach(id) => {
+                let Some(grid) = self.other_windows.get_mut(&id) else {
+                    return Task::none();
+                };
+                let target = grid
+                    .origin
+                    .filter(|&(id, pane)| {
+                        id == self.pane_model.id && self.pane_model.panes.get(pane).is_some()
+                    })
+                    .map(|(_, pane)| pane)
+                    .unwrap_or(self.pane_model.focused());
+                let Some(empty) = grid.move_active_to(Some(&mut self.pane_model), target) else {
+                    return Task::none();
+                };
+                self.pane_model.panes.restore();
+                let source = if empty {
+                    self.other_windows.remove(&id);
+                    window::close(id)
+                } else {
+                    self.update_window(id, Message::WindowFocused)
+                };
+                return Task::batch([
+                    source,
+                    self.refresh_title(None),
+                    window::gain_focus(self.pane_model.id),
+                ]);
+            }
             Message::AppTheme(app_theme) => {
                 config_set!(app_theme, app_theme);
                 return self.update_config();
@@ -1955,7 +2249,7 @@ impl Application for App {
             Message::ClearScrollback(entity_opt) => {
                 if let Some(tab_model) = self.pane_model.active() {
                     let entity = entity_opt.unwrap_or_else(|| tab_model.active());
-                    if let Some(terminal) = tab_model.data::<Mutex<Terminal>>(entity) {
+                    if let Some(terminal) = tab_model.data::<TerminalHandle>(entity) {
                         let terminal = terminal.lock().unwrap();
                         let mut term = terminal.term.lock();
                         term.grid_mut().clear_history();
@@ -2176,7 +2470,7 @@ impl Application for App {
             Message::Copy(entity_opt) => {
                 if let Some(tab_model) = self.pane_model.active() {
                     let entity = entity_opt.unwrap_or_else(|| tab_model.active());
-                    if let Some(terminal) = tab_model.data::<Mutex<Terminal>>(entity) {
+                    if let Some(terminal) = tab_model.data::<TerminalHandle>(entity) {
                         let terminal = terminal.lock().unwrap();
                         let term = terminal.term.lock();
                         if let Some(text) = term.selection_to_string() {
@@ -2191,7 +2485,7 @@ impl Application for App {
             Message::CopyOrSigint(entity_opt) => {
                 if let Some(tab_model) = self.pane_model.active() {
                     let entity = entity_opt.unwrap_or_else(|| tab_model.active());
-                    if let Some(terminal) = tab_model.data::<Mutex<Terminal>>(entity) {
+                    if let Some(terminal) = tab_model.data::<TerminalHandle>(entity) {
                         let mut terminal = terminal.lock().unwrap();
                         let mut term = terminal.term.lock();
                         if let Some(text) = term.selection_to_string() {
@@ -2215,14 +2509,12 @@ impl Application for App {
                 return self.update_focus();
             }
             Message::ToggleFullscreen => {
-                if let Some(window_id) = self.core.main_window_id() {
-                    return cosmic::command::toggle_maximize(window_id);
-                }
+                return cosmic::command::toggle_maximize(self.pane_model.id);
             }
             Message::CopyPrimary(entity_opt) => {
                 if let Some(tab_model) = self.pane_model.active() {
                     let entity = entity_opt.unwrap_or_else(|| tab_model.active());
-                    if let Some(terminal) = tab_model.data::<Mutex<Terminal>>(entity) {
+                    if let Some(terminal) = tab_model.data::<TerminalHandle>(entity) {
                         let terminal = terminal.lock().unwrap();
                         let term = terminal.term.lock();
                         if let Some(text) = term.selection_to_string() {
@@ -2246,12 +2538,10 @@ impl Application for App {
                                 let mut font_system = font_system().write().unwrap();
                                 font_system.raw().db_mut().set_monospace_family(font_name);
                             }
-                            let panes: Vec<_> = self.pane_model.panes.iter().collect();
-                            for (_pane, tab_model) in panes {
+                            for tab_model in self.all_tabs() {
                                 let entities: Vec<_> = tab_model.iter().collect();
                                 for entity in entities {
-                                    if let Some(terminal) =
-                                        tab_model.data::<Mutex<Terminal>>(entity)
+                                    if let Some(terminal) = tab_model.data::<TerminalHandle>(entity)
                                     {
                                         let mut terminal = terminal.lock().unwrap();
                                         terminal.update_cell_size();
@@ -2348,35 +2638,35 @@ impl Application for App {
             }
             Message::Drop(None) => {}
             Message::Find(find) => {
-                self.find = find;
+                self.pane_model.find = find;
                 if find {
-                    if let Some(tab_model) = self.pane_model.active() {
+                    if let Some(tab_model) = self.pane_model.panes.get(self.pane_model.focused()) {
                         let entity = tab_model.active();
-                        if let Some(terminal) = tab_model.data::<Mutex<Terminal>>(entity) {
+                        if let Some(terminal) = tab_model.data::<TerminalHandle>(entity) {
                             let terminal = terminal.lock().unwrap();
                             let term = terminal.term.lock();
                             if let Some(text) = term.selection_to_string() {
-                                self.find_search_value = text;
+                                self.pane_model.find_search_value = text;
                             }
                         }
                     } else {
                         log::warn!("Failed to get focused pane");
                     }
                 } else {
-                    self.find_search_value.clear();
+                    self.pane_model.find_search_value.clear();
                 }
 
                 // Focus correct input
                 return self.update_focus();
             }
             Message::FindNext => {
-                if !self.find_search_value.is_empty()
+                if !self.pane_model.find_search_value.is_empty()
                     && let Some(tab_model) = self.pane_model.active()
                 {
                     let entity = tab_model.active();
-                    if let Some(terminal) = tab_model.data::<Mutex<Terminal>>(entity) {
+                    if let Some(terminal) = tab_model.data::<TerminalHandle>(entity) {
                         let mut terminal = terminal.lock().unwrap();
-                        terminal.search(&self.find_search_value, true);
+                        terminal.search(&self.pane_model.find_search_value, true);
                     }
                 }
 
@@ -2384,13 +2674,13 @@ impl Application for App {
                 return self.update_focus();
             }
             Message::FindPrevious => {
-                if !self.find_search_value.is_empty()
+                if !self.pane_model.find_search_value.is_empty()
                     && let Some(tab_model) = self.pane_model.active()
                 {
                     let entity = tab_model.active();
-                    if let Some(terminal) = tab_model.data::<Mutex<Terminal>>(entity) {
+                    if let Some(terminal) = tab_model.data::<TerminalHandle>(entity) {
                         let mut terminal = terminal.lock().unwrap();
-                        terminal.search(&self.find_search_value, false);
+                        terminal.search(&self.pane_model.find_search_value, false);
                     }
                 }
 
@@ -2398,7 +2688,7 @@ impl Application for App {
                 return self.update_focus();
             }
             Message::FindSearchValueChanged(value) => {
-                self.find_search_value = value;
+                self.pane_model.find_search_value = value;
             }
             Message::MiddleClick(pane, entity_opt) => {
                 self.pane_model.set_focus(pane);
@@ -2423,6 +2713,7 @@ impl Application for App {
                         return self.update(Message::Paste(None));
                     }
                     Key::Named(Named::Escape) => {
+                        self.dragged_session = None;
                         // Handled by on_escape
                         return Task::none();
                     }
@@ -2466,7 +2757,7 @@ impl Application for App {
             Message::CopyUrlByMenu => {
                 if let Some(tab_model) = self.pane_model.active() {
                     let entity = tab_model.active();
-                    if let Some(terminal) = tab_model.data::<Mutex<Terminal>>(entity) {
+                    if let Some(terminal) = tab_model.data::<TerminalHandle>(entity) {
                         let mut terminal = terminal.lock().unwrap();
                         if let Some(url) =
                             terminal.context_menu.as_ref().and_then(|m| m.link.as_ref())
@@ -2484,7 +2775,7 @@ impl Application for App {
             Message::LaunchUrlByMenu => {
                 if let Some(tab_model) = self.pane_model.active() {
                     let entity = tab_model.active();
-                    if let Some(terminal) = tab_model.data::<Mutex<Terminal>>(entity) {
+                    if let Some(terminal) = tab_model.data::<TerminalHandle>(entity) {
                         let mut terminal = terminal.lock().unwrap();
                         if let Some(url) =
                             terminal.context_menu.as_ref().and_then(|m| m.link.as_ref())
@@ -2563,8 +2854,7 @@ impl Application for App {
             }
             Message::PaneClicked(pane) => {
                 self.pane_model.set_focus(pane);
-                let title_task = self.update_title(Some(pane));
-                return Task::batch([self.update_focus(), title_task]);
+                return self.update_title(Some(pane));
             }
             Message::PaneSplit(axis) => {
                 let result = self.pane_model.panes.split(
@@ -2573,7 +2863,9 @@ impl Application for App {
                     segmented_button::ModelBuilder::default().build(),
                 );
                 if let Some((pane, _)) = result {
-                    self.terminal_ids.insert(pane, widget::Id::unique());
+                    self.pane_model
+                        .terminal_ids
+                        .insert(pane, widget::Id::unique());
                     let command =
                         self.create_and_focus_new_terminal(pane, self.get_default_profile(), false);
                     self.pane_model.panes_created += 1;
@@ -2610,17 +2902,17 @@ impl Application for App {
                 return self.password_mgr.update(msg);
             }
             #[cfg(feature = "password_manager")]
-            Message::PasswordPaste(password, pane) => {
-                if let Some(tab_model) = self.pane_model.panes.get(pane) {
-                    let entity = tab_model.active();
-                    if let Some(terminal) = tab_model.data::<Mutex<Terminal>>(entity) {
-                        let terminal = terminal.lock().unwrap();
-                        terminal.paste(password.into_unsecure());
-                        terminal.input_scroll(b"\n".as_slice());
-                        self.core.set_show_context(false);
-                        self.password_mgr.clear();
-                    }
+            Message::PasswordPaste(password, session) => {
+                if let Some((grid, pane, entity)) = self.session_location(session)
+                    && let Some(tabs) = grid.panes.get(pane)
+                    && let Some(terminal) = tabs.data::<TerminalHandle>(entity)
+                {
+                    let terminal = terminal.lock().unwrap();
+                    terminal.paste(password.into_unsecure());
+                    terminal.input_scroll(b"\n".as_slice());
                 }
+                self.core.set_show_context(false);
+                self.password_mgr.clear();
             }
             Message::Paste(entity_opt) => {
                 return clipboard::read().map(move |value_opt| match value_opt {
@@ -2635,12 +2927,12 @@ impl Application for App {
                 });
             }
             Message::PasteValue(entity_opt, value) => {
-                if self.find || self.core.show_context() {
+                if self.pane_model.find || self.context_visible() {
                     return Task::none();
                 }
                 if let Some(tab_model) = self.pane_model.active() {
                     let entity = entity_opt.unwrap_or_else(|| tab_model.active());
-                    if let Some(terminal) = tab_model.data::<Mutex<Terminal>>(entity) {
+                    if let Some(terminal) = tab_model.data::<TerminalHandle>(entity) {
                         let terminal = terminal.lock().unwrap();
                         terminal.paste(value);
                     }
@@ -2698,9 +2990,9 @@ impl Application for App {
             }
             Message::ProfileRemove(profile_id) => {
                 // Reset matching terminals to default profile
-                for (_pane, tab_model) in self.pane_model.panes.iter() {
+                for tab_model in self.all_tabs() {
                     for entity in tab_model.iter() {
-                        if let Some(terminal) = tab_model.data::<Mutex<Terminal>>(entity) {
+                        if let Some(terminal) = tab_model.data::<TerminalHandle>(entity) {
                             let mut terminal = terminal.lock().unwrap();
                             if terminal.profile_id_opt == Some(profile_id) {
                                 terminal.profile_id_opt = None;
@@ -2747,7 +3039,7 @@ impl Application for App {
             Message::SelectAll(entity_opt) => {
                 if let Some(tab_model) = self.pane_model.active() {
                     let entity = entity_opt.unwrap_or_else(|| tab_model.active());
-                    if let Some(terminal) = tab_model.data::<Mutex<Terminal>>(entity) {
+                    if let Some(terminal) = tab_model.data::<TerminalHandle>(entity) {
                         let mut terminal = terminal.lock().unwrap();
                         terminal.select_all();
                     }
@@ -2825,36 +3117,11 @@ impl Application for App {
                 }
             }
             Message::TabClose(entity_opt) => {
-                if let Some(tab_model) = self.pane_model.active_mut() {
+                if let Some(tab_model) = self.pane_model.active() {
                     let entity = entity_opt.unwrap_or_else(|| tab_model.active());
-
-                    // Activate closest item if closing active tab
-                    if entity == tab_model.active()
-                        && let Some(position) = tab_model.position(entity)
-                    {
-                        if position > 0 {
-                            tab_model.activate_position(position - 1);
-                        } else {
-                            tab_model.activate_position(position + 1);
-                        }
-                    }
-
-                    // Remove item
-                    tab_model.remove(entity);
-
-                    // If that was the last tab, close current pane
-                    if tab_model.iter().next().is_none() {
-                        if let Some((_state, sibling)) =
-                            self.pane_model.panes.close(self.pane_model.focused())
-                        {
-                            self.terminal_ids.remove(&self.pane_model.focused());
-                            self.pane_model.set_focus(sibling);
-                        } else {
-                            //Last pane, closing window
-                            if let Some(window_id) = self.core.main_window_id() {
-                                return window::close(window_id);
-                            }
-                        }
+                    let pane = self.pane_model.focused();
+                    if self.pane_model.remove_tab(pane, entity) {
+                        return window::close(self.pane_model.id);
                     }
                 }
 
@@ -2864,7 +3131,7 @@ impl Application for App {
                 let mut tasks = Vec::new();
                 // Close terminal context menu state
                 if let Some(tab_model) = self.pane_model.active()
-                    && let Some(terminal) = tab_model.data::<Mutex<Terminal>>(entity)
+                    && let Some(terminal) = tab_model.data::<TerminalHandle>(entity)
                 {
                     let mut terminal = terminal.lock().unwrap();
                     //Some actions need the menu_state,
@@ -2884,7 +3151,7 @@ impl Application for App {
                 // Clear all terminal context_menu state
                 for (_, tab_model) in self.pane_model.panes.iter() {
                     for entity in tab_model.iter() {
-                        if let Some(terminal) = tab_model.data::<Mutex<Terminal>>(entity) {
+                        if let Some(terminal) = tab_model.data::<TerminalHandle>(entity) {
                             let mut terminal = terminal.lock().unwrap();
                             if terminal.context_menu.take().is_some() {
                                 terminal.active_regex_match = None;
@@ -2899,7 +3166,7 @@ impl Application for App {
                     && let Some(tab_model) = self.pane_model.panes.get(pane)
                 {
                     let entity = tab_model.active();
-                    if let Some(terminal) = tab_model.data::<Mutex<Terminal>>(entity) {
+                    if let Some(terminal) = tab_model.data::<TerminalHandle>(entity) {
                         terminal.lock().unwrap().context_menu = Some(menu_state);
                     }
                     self.pane_model.set_focus(pane);
@@ -3006,7 +3273,7 @@ impl Application for App {
                     },
                     TermEvent::ColorRequest(index, f) => {
                         if let Some(tab_model) = self.pane_model.panes.get(pane)
-                            && let Some(terminal) = tab_model.data::<Mutex<Terminal>>(entity)
+                            && let Some(terminal) = tab_model.data::<TerminalHandle>(entity)
                         {
                             let terminal = terminal.lock().unwrap();
                             let rgb = terminal.effective_color(index);
@@ -3018,11 +3285,14 @@ impl Application for App {
                         //TODO: should we blink the cursor?
                     }
                     TermEvent::Exit => {
-                        return self.update(Message::TabClose(Some(entity)));
+                        if self.pane_model.remove_tab(pane, entity) {
+                            return window::close(self.pane_model.id);
+                        }
+                        return self.refresh_title(None);
                     }
                     TermEvent::PtyWrite(text) => {
                         if let Some(tab_model) = self.pane_model.panes.get(pane)
-                            && let Some(terminal) = tab_model.data::<Mutex<Terminal>>(entity)
+                            && let Some(terminal) = tab_model.data::<TerminalHandle>(entity)
                         {
                             let terminal = terminal.lock().unwrap();
                             terminal.input_no_scroll(text.into_bytes());
@@ -3031,7 +3301,7 @@ impl Application for App {
                     TermEvent::ResetTitle => {
                         if let Some(tab_model) = self.pane_model.panes.get_mut(pane) {
                             let tab_title_override =
-                                if let Some(terminal) = tab_model.data::<Mutex<Terminal>>(entity) {
+                                if let Some(terminal) = tab_model.data::<TerminalHandle>(entity) {
                                     let terminal = terminal.lock().unwrap();
                                     terminal.tab_title_override.clone()
                                 } else {
@@ -3042,11 +3312,11 @@ impl Application for App {
                                 tab_title_override.unwrap_or_else(|| fl!("new-terminal")),
                             );
                         }
-                        return self.update_title(Some(pane));
+                        return self.refresh_title(Some(pane));
                     }
                     TermEvent::TextAreaSizeRequest(f) => {
                         if let Some(tab_model) = self.pane_model.panes.get(pane)
-                            && let Some(terminal) = tab_model.data::<Mutex<Terminal>>(entity)
+                            && let Some(terminal) = tab_model.data::<TerminalHandle>(entity)
                         {
                             let terminal = terminal.lock().unwrap();
                             let text = f(terminal.size().into());
@@ -3056,7 +3326,7 @@ impl Application for App {
                     TermEvent::Title(title) => {
                         if let Some(tab_model) = self.pane_model.panes.get_mut(pane) {
                             let has_override =
-                                if let Some(terminal) = tab_model.data::<Mutex<Terminal>>(entity) {
+                                if let Some(terminal) = tab_model.data::<TerminalHandle>(entity) {
                                     let terminal = terminal.lock().unwrap();
                                     terminal.tab_title_override.is_some()
                                 } else {
@@ -3066,11 +3336,11 @@ impl Application for App {
                                 tab_model.text_set(entity, title);
                             }
                         }
-                        return self.update_title(Some(pane));
+                        return self.refresh_title(Some(pane));
                     }
                     TermEvent::MouseCursorDirty | TermEvent::Wakeup => {
                         if let Some(tab_model) = self.pane_model.panes.get(pane)
-                            && let Some(terminal) = tab_model.data::<Mutex<Terminal>>(entity)
+                            && let Some(terminal) = tab_model.data::<TerminalHandle>(entity)
                         {
                             let mut terminal = terminal.lock().unwrap();
                             terminal.needs_update = true;
@@ -3082,33 +3352,14 @@ impl Application for App {
                 }
             }
             Message::TermEventTx(term_event_tx) => {
-                // Check if the terminal event channel was reset
-                if self.term_event_tx_opt.is_some() {
-                    // Close tabs using old terminal event channel
+                let mut tasks = Vec::new();
+                if self.term_event_tx_opt.replace(term_event_tx).is_some() {
                     log::warn!("terminal event channel reset, closing tabs");
-
-                    // First, close other panes
-                    while let Some((_state, sibling)) =
-                        self.pane_model.panes.close(self.pane_model.focused())
-                    {
-                        self.terminal_ids.remove(&self.pane_model.focused());
-                        self.pane_model.set_focus(sibling);
-                    }
-
-                    // Next, close all tabs in the active pane
-                    if let Some(tab_model) = self.pane_model.active_mut() {
-                        let entities: Vec<_> = tab_model.iter().collect();
-                        for entity in entities {
-                            tab_model.remove(entity);
-                        }
-                    }
+                    tasks.extend(self.other_windows.drain().map(|(id, _)| window::close(id)));
+                    self.pane_model = TerminalPaneGrid::new(self.pane_model.id);
                 }
-
-                // Set new terminal event channel
-                self.term_event_tx_opt = Some(term_event_tx);
-
-                // Spawn first tab
-                return self.update(Message::TabNew);
+                tasks.push(self.update(Message::TabNew));
+                return Task::batch(tasks);
             }
             Message::ToggleContextPage(context_page) => {
                 if self.context_page == context_page {
@@ -3122,7 +3373,7 @@ impl Application for App {
                     #[cfg(feature = "password_manager")]
                     if ContextPage::PasswordManager == context_page {
                         if self.core.show_context() {
-                            self.password_mgr.pane = Some(self.pane_model.focused());
+                            self.password_mgr.session = self.pane_model.active_session();
                             return self.password_mgr.refresh_password_list();
                         } else {
                             self.password_mgr.clear();
@@ -3167,7 +3418,7 @@ impl Application for App {
 
                 #[cfg(feature = "password_manager")]
                 if ContextPage::PasswordManager == context_page {
-                    self.password_mgr.pane = Some(self.pane_model.focused());
+                    self.password_mgr.session = self.pane_model.active_session();
                     return self.password_mgr.refresh_password_list();
                 }
             }
@@ -3175,9 +3426,7 @@ impl Application for App {
                 config_set!(default_profile, default.then_some(profile_id));
             }
             Message::WindowClose => {
-                if let Some(window_id) = self.core.main_window_id() {
-                    return window::close(window_id);
-                }
+                return window::close(self.pane_model.id);
             }
             Message::WindowNew => match env::current_exe() {
                 Ok(exe) => {
@@ -3200,10 +3449,10 @@ impl Application for App {
                 }
             },
             Message::WindowFocused => {
-                if !self.core.show_context() {
+                if !self.context_visible() {
                     self.pane_model.update_terminal_focus();
                 }
-                return self.update_focus();
+                return self.update_title(None);
             }
             Message::WindowUnfocused => {
                 self.pane_model.unfocus_all_terminals();
@@ -3304,7 +3553,12 @@ impl Application for App {
     }
 
     fn header_start(&self) -> Vec<Element<'_, Self::Message>> {
-        vec![menu_bar(&self.core, &self.config, &self.key_binds)]
+        vec![menu_bar(
+            &self.core,
+            &self.config,
+            &self.key_binds,
+            self.pane_model.can_detach(),
+        )]
     }
 
     fn header_end(&self) -> Vec<Element<'_, Self::Message>> {
@@ -3317,15 +3571,151 @@ impl Application for App {
         ]
     }
 
+    fn on_close_requested(&self, id: window::Id) -> Option<Message> {
+        Some(Message::WindowClosed(id))
+    }
+
     fn view_window(&self, window_id: window::Id) -> Element<'_, Message> {
+        if let Some(grid) = self.other_windows.get(&window_id) {
+            let scoped = move |message| match message {
+                Message::InWindow(..) => message,
+                _ => Message::InWindow(window_id, Box::new(message)),
+            };
+            let header = widget::header_bar()
+                .title(
+                    grid.active()
+                        .and_then(|tabs| tabs.text(tabs.active()))
+                        .unwrap_or_default(),
+                )
+                .focused(self.core.focused_window() == Some(window_id))
+                .on_drag(Message::WindowDrag(window_id))
+                .on_double_click(scoped(Message::ToggleFullscreen))
+                .on_maximize(scoped(Message::ToggleFullscreen))
+                .on_close(scoped(Message::WindowClose));
+            return widget::container(
+                widget::column([])
+                    .push(header)
+                    .push(self.view_grid(grid).map(scoped)),
+            )
+            .class(style::Container::WindowBackground)
+            .into();
+        }
         match &self.dialog_opt {
             Some(dialog) => dialog.view(window_id),
             None => widget::text("Unknown window ID").into(),
         }
     }
 
-    /// Creates a view after each update.
-    fn view(&self) -> Element<'_, Self::Message> {
+    fn view(&self) -> Element<'_, Message> {
+        self.view_grid(&self.pane_model)
+    }
+
+    fn system_theme_update(
+        &mut self,
+        _keys: &[&'static str],
+        _new_theme: &cosmic::cosmic_theme::Theme,
+    ) -> Task<Self::Message> {
+        self.update(Message::SystemThemeChange)
+    }
+
+    fn subscription(&self) -> Subscription<Self::Message> {
+        struct ConfigSubscription;
+        struct TerminalEventSubscription;
+
+        Subscription::batch([
+            if self.dragged_session.is_some() && !tab_drag::native() {
+                iced::time::every(std::time::Duration::from_millis(32))
+                    .map(|_| Message::TabDrag(TabDrag::Track))
+            } else {
+                Subscription::none()
+            },
+            event::listen_with(|event, _status, id| {
+                use iced::clipboard::dnd::{DndEvent, OfferEvent, SourceEvent};
+                let message = match event {
+                    Event::Window(window::Event::Opened { .. }) if !tab_drag::native() => {
+                        Some(Message::WindowOpened)
+                    }
+                    Event::Window(window::Event::Rescaled(scale)) => {
+                        Some(Message::WindowScale(scale))
+                    }
+                    Event::Dnd(DndEvent::Offer(
+                        _,
+                        OfferEvent::Enter { x, y, .. } | OfferEvent::Motion { x, y },
+                    )) => {
+                        return Some(Message::TabDrag(TabDrag::Hover(Some((
+                            id,
+                            iced::Point::new(x as f32, y as f32),
+                        )))));
+                    }
+                    Event::Dnd(DndEvent::Offer(
+                        _,
+                        OfferEvent::Leave | OfferEvent::LeaveDestination,
+                    )) => return Some(Message::TabDrag(TabDrag::Hover(None))),
+                    Event::Dnd(DndEvent::Source(SourceEvent::Cancelled)) => {
+                        return Some(Message::TabDrag(TabDrag::Outside));
+                    }
+                    Event::Dnd(DndEvent::Source(SourceEvent::Finished)) => {
+                        return Some(Message::TabDrag(TabDrag::Cancel));
+                    }
+                    Event::Keyboard(KeyEvent::KeyPressed {
+                        key,
+                        physical_key,
+                        modifiers,
+                        ..
+                    }) => Some(Message::Key(modifiers, physical_key, key)),
+                    Event::Keyboard(KeyEvent::ModifiersChanged(modifiers)) => {
+                        Some(Message::Modifiers(modifiers))
+                    }
+                    Event::Mouse(MouseEvent::ButtonReleased(MouseButton::Left)) => {
+                        Some(Message::CopyPrimary(None))
+                    }
+                    _ => None,
+                }?;
+                Some(Message::InWindow(id, Box::new(message)))
+            }),
+            Subscription::run_with(TypeId::of::<TerminalEventSubscription>(), |_| {
+                stream::channel(
+                    100,
+                    |mut output: iced::futures::channel::mpsc::Sender<Message>| async move {
+                        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+                        output.send(Message::TermEventTx(event_tx)).await.unwrap();
+
+                        while let Some((session, event)) = event_rx.recv().await {
+                            output
+                                .send(Message::SessionEvent(session, event))
+                                .await
+                                .unwrap();
+                        }
+
+                        panic!("terminal event channel closed");
+                    },
+                )
+            }),
+            cosmic_config::config_subscription(
+                TypeId::of::<ConfigSubscription>(),
+                Self::APP_ID.into(),
+                CONFIG_VERSION,
+            )
+            .map(|update| {
+                if !update.errors.is_empty() {
+                    log::debug!(
+                        "errors loading config {:?}: {:?}",
+                        update.keys,
+                        update.errors
+                    );
+                }
+                Message::Config(Box::new(update.config))
+            }),
+            match &self.dialog_opt {
+                Some(dialog) => dialog.subscription(),
+                None => Subscription::none(),
+            },
+        ])
+    }
+}
+
+impl App {
+    fn view_grid<'a>(&'a self, grid: &'a TerminalPaneGrid) -> Element<'a, Message> {
         let t = self.core().system_theme();
         let cosmic = t.cosmic();
         let cosmic_theme::Spacing {
@@ -3334,8 +3724,7 @@ impl Application for App {
             ..
         } = cosmic.spacing;
 
-        let show_pane_borders =
-            self.config.show_pane_borders && self.pane_model.panes.panes.len() > 1;
+        let show_pane_borders = self.config.show_pane_borders && grid.panes.panes.len() > 1;
         let pane_corner_radius: iced::border::Radius = {
             let pad = f32::from(space_xxxs) / 2.0;
             cosmic
@@ -3343,49 +3732,106 @@ impl Application for App {
                 .map(|r| if r > 0.0 { r + pad } else { 0.0 })
                 .into()
         };
-        let pane_grid = PaneGrid::new(&self.pane_model.panes, |pane, tab_model, _is_maximized| {
+        let drag = self
+            .dragged_session
+            .and_then(|session| self.session_location(session));
+        let pointer = self
+            .drag_pointer
+            .filter(|(id, _)| drag.is_some() && *id == grid.id)
+            .map(|(_, p)| p);
+        let pane_grid = PaneGrid::new(&grid.panes, |pane, tab_model, _is_maximized| {
             let mut tab_column = widget::column::with_capacity(1);
 
-            if tab_model.iter().count() > 1 {
+            if tab_model.len() > 1 || !self.other_windows.is_empty() {
+                let id = grid.id;
+                let mut bar = widget::tab_bar::horizontal(tab_model)
+                    .button_height(32)
+                    .button_spacing(space_xxs)
+                    .window_id(id)
+                    .on_surface_action(Message::Surface)
+                    .on_activate(move |entity| Message::TabSelect(pane, entity))
+                    .on_close(move |entity| Message::TabCloseIn(pane, entity));
+                if tab_drag::native() {
+                    bar = bar
+                        .enable_tab_drag(tab_drag::MIME.into())
+                        .tab_drag_threshold(tab_drag::THRESHOLD)
+                        .on_reorder(move |event| Message::ReorderTab(pane, event))
+                        .on_dnd_drop::<tab_drag::TabMarker>(move |entity, marker, _| {
+                            Message::TabDrag(if marker.is_some() {
+                                TabDrag::Drop(id, pane, entity)
+                            } else {
+                                TabDrag::Cancel
+                            })
+                        });
+                }
+                // The segmented button overlay is anchored to the entire tab
+                // width. A single full-width tab needs a cursor-anchored menu.
+                let single = tab_model.len() == 1 && !tab_drag::native();
+                let menu = menu::tab_menu(
+                    tab_model,
+                    grid.can_detach(),
+                    id,
+                    Some(id) != self.core.main_window_id(),
+                    single,
+                );
+                let bar: Element<'_, Message> = if single {
+                    widget::context_menu(bar, Some(menu))
+                        .window_id(id)
+                        .on_open(Message::TabMenu(pane, tab_model.active()))
+                        .into()
+                } else {
+                    bar.on_context(move |entity| Message::TabMenu(pane, entity))
+                        .context_menu(Some(menu))
+                        .into()
+                };
+                let gestures = Element::new(tab_drag::Gestures {
+                    dragged: drag
+                        .filter(|(source, p, _)| source.id == grid.id && *p == pane)
+                        .map(|(_, _, entity)| entity),
+                    pointer,
+                    title: drag
+                        .filter(|_| grid.focused() == pane)
+                        .and_then(|(source, p, entity)| source.panes.get(p)?.text(entity)),
+                    grid,
+                    pane,
+                    tabs: tab_model,
+                });
                 tab_column = tab_column.push(
-                    widget::container(
-                        widget::tab_bar::horizontal(tab_model)
-                            .enable_tab_drag(String::from("x-cosmic-term/tab"))
-                            .on_reorder(move |event| Message::ReorderTab(pane, event))
-                            .tab_drag_threshold(25.)
-                            .button_height(32)
-                            .button_spacing(space_xxs)
-                            .on_activate(Message::TabActivate)
-                            .on_close(|entity| Message::TabClose(Some(entity))),
-                    )
-                    .class(style::Container::Custom(Box::new(|theme| {
-                        let cosmic = theme.cosmic();
-                        cosmic::iced::widget::container::Style {
-                            icon_color: Some(Color::from(cosmic.background(theme.transparent).on)),
-                            text_color: Some(Color::from(cosmic.background(theme.transparent).on)),
-                            background: Some(iced::Background::Color(
-                                cosmic.background(theme.transparent).base.into(),
-                            )),
-                            border: iced::Border::default(),
-                            shadow: iced::Shadow::default(),
-                            snap: true,
-                        }
-                    })))
-                    .width(Length::Fill),
+                    widget::container(iced::widget::stack([bar, gestures]))
+                        .class(style::Container::Custom(Box::new(|theme| {
+                            let cosmic = theme.cosmic();
+                            cosmic::iced::widget::container::Style {
+                                icon_color: Some(Color::from(
+                                    cosmic.background(theme.transparent).on,
+                                )),
+                                text_color: Some(Color::from(
+                                    cosmic.background(theme.transparent).on,
+                                )),
+                                background: Some(iced::Background::Color(
+                                    cosmic.background(theme.transparent).base.into(),
+                                )),
+                                border: iced::Border::default(),
+                                shadow: iced::Shadow::default(),
+                                snap: true,
+                            }
+                        })))
+                        .width(Length::Fill),
                 );
             }
 
             let entity = tab_model.active();
             let entity_middle_click = tab_model.active();
-            let terminal_id = self
+            let terminal_id = grid
                 .terminal_ids
                 .get(&pane)
                 .cloned()
                 .unwrap_or_else(widget::Id::unique);
-            if let Some(terminal) = tab_model.data::<Mutex<Terminal>>(entity) {
+            if let Some(terminal) = tab_model.data::<TerminalHandle>(entity) {
                 let mut terminal_box = terminal_box(terminal, &self.key_binds)
                     .id(terminal_id)
-                    .disabled(self.core.show_context())
+                    .disabled(
+                        self.core.main_window_id() == Some(grid.id) && self.core.show_context(),
+                    )
                     .on_context_menu(move |menu_state| Message::TabContextMenu(pane, menu_state))
                     .on_middle_click(move || Message::MiddleClick(pane, Some(entity_middle_click)))
                     .on_open_hyperlink(Some(Box::new(Message::LaunchUrl)))
@@ -3420,25 +3866,30 @@ impl Application for App {
                 let mut context_menu = widget::context_menu(
                     terminal_box,
                     context_link.map(|link| {
-                        menu::context_menu(&self.config, &self.key_binds, entity, link)
+                        menu::context_menu(
+                            &self.config,
+                            &self.key_binds,
+                            grid.id,
+                            entity,
+                            link,
+                            grid.can_detach(),
+                        )
                     }),
                 )
                 .item_width(widget::menu::ItemWidth::Uniform(360))
                 .on_close(Message::TabContextMenu(pane, None))
                 .on_surface_action(Message::Surface);
-                if let Some(window_id) = self.core.main_window_id() {
-                    context_menu = context_menu.window_id(window_id);
-                }
+                context_menu = context_menu.window_id(grid.id);
                 tab_column = tab_column.push(context_menu);
             }
 
             //Only draw find in the currently focused pane
-            if self.find && pane == self.pane_model.focused() {
+            if grid.find && pane == grid.focused() {
                 let find_input = widget::text_input::text_input(
                     fl!("find-placeholder"),
-                    &self.find_search_value,
+                    &grid.find_search_value,
                 )
-                .id(self.find_search_id.clone())
+                .id(grid.find_search_id.clone())
                 .on_input(Message::FindSearchValueChanged)
                 // This is inverted for ease of use, usually in terminals you want to search
                 // upwards, which is FindPrevious
@@ -3522,74 +3973,6 @@ impl Application for App {
         } else {
             pane_grid.into()
         }
-    }
-
-    fn system_theme_update(
-        &mut self,
-        _keys: &[&'static str],
-        _new_theme: &cosmic::cosmic_theme::Theme,
-    ) -> Task<Self::Message> {
-        self.update(Message::SystemThemeChange)
-    }
-
-    fn subscription(&self) -> Subscription<Self::Message> {
-        struct ConfigSubscription;
-        struct TerminalEventSubscription;
-
-        Subscription::batch([
-            event::listen_with(|event, _status, _window_id| match event {
-                Event::Keyboard(KeyEvent::KeyPressed {
-                    key,
-                    physical_key,
-                    modifiers,
-                    ..
-                }) => Some(Message::Key(modifiers, physical_key, key)),
-                Event::Keyboard(KeyEvent::ModifiersChanged(modifiers)) => {
-                    Some(Message::Modifiers(modifiers))
-                }
-                Event::Mouse(MouseEvent::ButtonReleased(MouseButton::Left)) => {
-                    Some(Message::CopyPrimary(None))
-                }
-                _ => None,
-            }),
-            Subscription::run_with(TypeId::of::<TerminalEventSubscription>(), |_| {
-                stream::channel(
-                    100,
-                    |mut output: iced::futures::channel::mpsc::Sender<Message>| async move {
-                        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
-                        output.send(Message::TermEventTx(event_tx)).await.unwrap();
-
-                        while let Some((pane, entity, event)) = event_rx.recv().await {
-                            output
-                                .send(Message::TermEvent(pane, entity, event))
-                                .await
-                                .unwrap();
-                        }
-
-                        panic!("terminal event channel closed");
-                    },
-                )
-            }),
-            cosmic_config::config_subscription(
-                TypeId::of::<ConfigSubscription>(),
-                Self::APP_ID.into(),
-                CONFIG_VERSION,
-            )
-            .map(|update| {
-                if !update.errors.is_empty() {
-                    log::debug!(
-                        "errors loading config {:?}: {:?}",
-                        update.keys,
-                        update.errors
-                    );
-                }
-                Message::Config(Box::new(update.config))
-            }),
-            match &self.dialog_opt {
-                Some(dialog) => dialog.subscription(),
-                None => Subscription::none(),
-            },
-        ])
     }
 }
 

@@ -57,6 +57,9 @@ features = [
     "surface-message",
 ]
 
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = "0.13"
+
 [target.'cfg(unix)'.dependencies]
 fork = "0.12"
 

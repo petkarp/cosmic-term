@@ -6,8 +6,8 @@ use cosmic::widget::menu::{Item as MenuItem, menu_button};
 use cosmic::{
     Element,
     app::Core,
-    iced::core::Border,
     iced::{Background, Length},
+    iced::{core::Border, window},
     widget::{
         self,
         menu::{ItemHeight, ItemWidth},
@@ -29,24 +29,61 @@ pub struct MenuState {
 
 /// A context menu action dispatched to the tab the menu was opened on.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct TabAction(pub segmented_button::Entity, pub Action);
+struct TabAction(window::Id, Option<segmented_button::Entity>, Action);
 
 impl MenuAction for TabAction {
     type Message = Message;
 
     fn message(&self) -> Message {
-        Message::TabContextAction(self.0, self.1)
+        // Wayland popups have their own surface, outside the parent view's map.
+        let message = match self.1 {
+            Some(entity) => Message::TabContextAction(entity, self.2),
+            None => self.2.message(None),
+        };
+        Message::InWindow(self.0, Box::new(message))
+    }
+}
+
+pub fn tab_menu(
+    tabs: &segmented_button::SingleSelectModel,
+    can_detach: bool,
+    id: window::Id,
+    detached: bool,
+    single: bool,
+) -> Vec<widget::menu::Tree<Message>> {
+    // The right-click handler selects the clicked tab, including when the
+    // bar is scrolled. The menu entries all act on that selection.
+    let items = || {
+        let item = |label, action| MenuItem::Button(label, None, TabAction(id, None, action));
+        let mut items = vec![item(fl!("new-tab"), Action::TabNew)];
+        if can_detach {
+            items.push(item(fl!("detach-tab"), Action::TabDetach));
+        }
+        if detached {
+            items.push(item(fl!("attach-tab"), Action::TabAttach(id)));
+        }
+        items.push(MenuItem::Divider);
+        items.push(item(fl!("close-tab"), Action::TabClose));
+        items
+    };
+    if single {
+        widget::menu::items(&HashMap::new(), items())
+    } else {
+        widget::menu::nav_context(&HashMap::new(), tabs.iter().map(|_| items()).collect())
     }
 }
 
 pub fn context_menu(
     config: &Config,
     key_binds: &HashMap<KeyBind, Action>,
+    id: window::Id,
     entity: segmented_button::Entity,
     link: Option<String>,
+    can_detach: bool,
 ) -> Vec<widget::menu::Tree<Message>> {
-    let item =
-        |label: String, action: Action| MenuItem::Button(label, None, TabAction(entity, action));
+    let item = |label: String, action: Action| {
+        MenuItem::Button(label, None, TabAction(id, Some(entity), action))
+    };
 
     let mut items = vec![
         item(fl!("new-tab"), Action::TabNew),
@@ -65,13 +102,20 @@ pub fn context_menu(
             fl!("window-header"),
             None,
             config.show_headerbar,
-            TabAction(entity, Action::ShowHeaderBar(!config.show_headerbar)),
+            TabAction(
+                id,
+                Some(entity),
+                Action::ShowHeaderBar(!config.show_headerbar),
+            ),
         ),
         MenuItem::Divider,
     ];
     #[cfg(feature = "password_manager")]
     items.push(item(fl!("menu-password-manager"), Action::PasswordManager));
     items.push(item(fl!("menu-settings"), Action::Settings));
+    if can_detach {
+        items.insert(1, item(fl!("detach-tab"), Action::TabDetach));
+    }
     // If we have a link, prepend the link items
     if link.is_some() {
         items.insert(0, item(fl!("open-link"), Action::LaunchUrlByMenu));
@@ -81,7 +125,7 @@ pub fn context_menu(
 
     let key_binds: HashMap<KeyBind, TabAction> = key_binds
         .iter()
-        .map(|(key_bind, action)| (key_bind.clone(), TabAction(entity, *action)))
+        .map(|(key_bind, action)| (key_bind.clone(), TabAction(id, Some(entity), *action)))
         .collect();
     widget::menu::items(&key_binds, items)
 }
@@ -139,6 +183,7 @@ pub fn menu_bar<'a>(
     core: &Core,
     config: &Config,
     key_binds: &HashMap<KeyBind, Action>,
+    can_detach: bool,
 ) -> Element<'a, Message> {
     let mut profile_items = Vec::with_capacity(config.profiles.len());
     for (name, id) in config.profile_names() {
@@ -164,6 +209,11 @@ pub fn menu_bar<'a>(
                     vec![
                         MenuItem::Button(fl!("new-tab"), None, Action::TabNew),
                         MenuItem::Button(fl!("new-window"), None, Action::WindowNew),
+                        if can_detach {
+                            MenuItem::Button(fl!("detach-tab"), None, Action::TabDetach)
+                        } else {
+                            MenuItem::ButtonDisabled(fl!("detach-tab"), None, Action::TabDetach)
+                        },
                         MenuItem::Divider,
                         MenuItem::Folder(fl!("profile"), profile_items),
                         MenuItem::Button(fl!("menu-profiles"), None, Action::Profiles),

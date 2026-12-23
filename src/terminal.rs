@@ -95,22 +95,17 @@ impl From<Size> for WindowSize {
 }
 
 #[derive(Clone)]
-pub struct EventProxy(
-    pane_grid::Pane,
-    segmented_button::Entity,
-    mpsc::UnboundedSender<(pane_grid::Pane, segmented_button::Entity, Event)>,
-    Arc<AtomicBool>,
-);
+pub struct EventProxy(u64, mpsc::UnboundedSender<(u64, Event)>, Arc<AtomicBool>);
 
 impl EventListener for EventProxy {
     fn send_event(&self, event: Event) {
         if matches!(&event, Event::Wakeup | Event::MouseCursorDirty)
-            && self.3.swap(true, Ordering::AcqRel)
+            && self.2.swap(true, Ordering::AcqRel)
         {
             return;
         }
         //TODO: handle error
-        let _ = self.2.send((self.0, self.1, event));
+        let _ = self.1.send((self.0, event));
     }
 }
 
@@ -157,26 +152,120 @@ fn convert_color(colors: &Colors, color: Color) -> cosmic_text::Color {
     cosmic_text::Color::rgb(rgb.r, rgb.g, rgb.b)
 }
 
+pub type TerminalHandle = std::rc::Rc<Mutex<Terminal>>;
+
 type TabModel = segmented_button::Model<segmented_button::SingleSelect>;
 
 pub struct TerminalPaneGrid {
+    pub id: cosmic::iced::window::Id,
+    pub terminal_ids: HashMap<pane_grid::Pane, cosmic::widget::Id>,
+    pub find: bool,
+    pub find_search_id: cosmic::widget::Id,
+    pub find_search_value: String,
+    // PTY events can already be queued when a tab moves. Resolve their stable
+    // session IDs to the current pane and tab only when handling the event.
+    pub sessions: HashMap<u64, (pane_grid::Pane, segmented_button::Entity)>,
+    pub raw_id: Option<u64>,
+    pub scale: f32,
+    pub tab_bounds: std::cell::RefCell<HashMap<pane_grid::Pane, cosmic::iced::Rectangle>>,
+    pub origin: Option<(cosmic::iced::window::Id, pane_grid::Pane)>,
     pub panes: pane_grid::State<TabModel>,
     pub panes_created: usize,
     focus: pane_grid::Pane,
 }
 
 impl TerminalPaneGrid {
-    pub fn new(model: TabModel) -> Self {
+    pub fn new(id: cosmic::iced::window::Id) -> Self {
+        let model = TabModel::default();
         let (panes, pane) = pane_grid::State::new(model);
         let mut terminal_ids = HashMap::new();
         terminal_ids.insert(pane, cosmic::widget::Id::unique());
 
         Self {
             panes,
+            id,
+            terminal_ids,
+            find: false,
+            find_search_id: cosmic::widget::Id::unique(),
+            find_search_value: String::new(),
+            sessions: HashMap::new(),
+            raw_id: None,
+            scale: 1.,
+            tab_bounds: Default::default(),
+            origin: None,
             panes_created: 1,
             focus: pane,
         }
     }
+
+    pub fn can_detach(&self) -> bool {
+        self.sessions.len() > 1
+    }
+
+    /// Return true when the window has no panes left to display.
+    pub fn remove_tab(&mut self, pane: pane_grid::Pane, entity: segmented_button::Entity) -> bool {
+        let Some(tabs) = self.panes.get_mut(pane) else {
+            return false;
+        };
+        let Some(position) = tabs.position(entity) else {
+            return false;
+        };
+        self.sessions
+            .retain(|_, location| *location != (pane, entity));
+        if tabs.active() == entity {
+            tabs.activate_position(if position == 0 { 1 } else { position - 1 });
+        }
+        tabs.remove(entity);
+        if tabs.iter().next().is_none() {
+            let Some((_, sibling)) = self.panes.close(pane) else {
+                return true;
+            };
+            self.terminal_ids.remove(&pane);
+            self.tab_bounds.get_mut().remove(&pane);
+            if self.focus == pane {
+                self.set_focus(sibling);
+            }
+        }
+        false
+    }
+
+    pub fn active_session(&self) -> Option<u64> {
+        self.session_at(self.focus, self.active()?.active())
+    }
+
+    pub fn session_at(
+        &self,
+        pane: pane_grid::Pane,
+        entity: segmented_button::Entity,
+    ) -> Option<u64> {
+        self.sessions
+            .iter()
+            .find_map(|(&id, &location)| (location == (pane, entity)).then_some(id))
+    }
+
+    /// Move the existing PTY and scrollback. Return whether the source is empty.
+    /// A missing destination grid means another pane in this window.
+    pub fn move_active_to(
+        &mut self,
+        destination: Option<&mut Self>,
+        target: pane_grid::Pane,
+    ) -> Option<bool> {
+        let tabs = self.active()?;
+        let entity = tabs.active();
+        let session = self.active_session()?;
+        let terminal = tabs.data::<TerminalHandle>(entity)?.clone();
+        let title = tabs.text(entity)?.to_owned();
+        destination.as_deref().unwrap_or(self).panes.get(target)?;
+        let empty = self.remove_tab(self.focus, entity);
+        let destination = destination.unwrap_or(self);
+        let target_tabs = destination.panes.get_mut(target)?;
+        let new_entity = target_tabs.insert().text(title).closable().activate().id();
+        target_tabs.data_set(new_entity, terminal);
+        destination.sessions.insert(session, (target, new_entity));
+        destination.set_focus(target);
+        Some(empty)
+    }
+
     pub fn active(&self) -> Option<&TabModel> {
         self.panes.get(self.focus)
     }
@@ -194,7 +283,7 @@ impl TerminalPaneGrid {
     pub fn update_terminal_focus(&self) {
         for (pane, tab_model) in self.panes.panes.iter() {
             let entity = tab_model.active();
-            if let Some(terminal) = tab_model.data::<Mutex<Terminal>>(entity) {
+            if let Some(terminal) = tab_model.data::<TerminalHandle>(entity) {
                 let mut terminal = terminal.lock().unwrap();
                 terminal.set_focused(self.focus == *pane);
                 terminal.update();
@@ -204,7 +293,7 @@ impl TerminalPaneGrid {
     pub fn unfocus_all_terminals(&self) {
         for tab_model in self.panes.panes.values() {
             let entity = tab_model.active();
-            if let Some(terminal) = tab_model.data::<Mutex<Terminal>>(entity) {
+            if let Some(terminal) = tab_model.data::<TerminalHandle>(entity) {
                 let mut terminal = terminal.lock().unwrap();
                 terminal.set_focused(false);
                 terminal.update();
@@ -274,9 +363,8 @@ impl Terminal {
     //TODO: error handling
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        pane: pane_grid::Pane,
-        entity: segmented_button::Entity,
-        event_tx: mpsc::UnboundedSender<(pane_grid::Pane, segmented_button::Entity, Event)>,
+        session: u64,
+        event_tx: mpsc::UnboundedSender<(u64, Event)>,
         config: Config,
         options: Options,
         app_config: &AppConfig,
@@ -329,7 +417,7 @@ impl Terminal {
             cell_height,
         };
         let wakeup_pending = Arc::new(AtomicBool::new(false));
-        let event_proxy = EventProxy(pane, entity, event_tx, wakeup_pending.clone());
+        let event_proxy = EventProxy(session, event_tx, wakeup_pending.clone());
         let term = Arc::new(FairMutex::new(Term::new(
             config,
             &size,
@@ -1289,5 +1377,85 @@ impl Drop for Terminal {
         if let Err(err) = self.notifier.0.send(Msg::Shutdown) {
             log::warn!("Failed to send shutdown message on dropped terminal: {err}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cosmic::iced::window;
+
+    #[test]
+    fn closing_a_background_pane_keeps_the_focused_session() {
+        let mut grid = TerminalPaneGrid::new(window::Id::unique());
+        let first = grid.focused();
+        let a = grid.active_mut().unwrap().insert().activate().id();
+        let (second, _) = grid
+            .panes
+            .split(pane_grid::Axis::Vertical, first, TabModel::default())
+            .unwrap();
+        let b = grid.panes.get_mut(second).unwrap().insert().activate().id();
+        // Entity IDs are local to each tab model.
+        grid.sessions.insert(1, (first, a));
+        grid.sessions.insert(2, (second, b));
+        assert!(grid.can_detach());
+        assert!(!grid.remove_tab(second, b));
+        assert_eq!(grid.focused(), first);
+        assert_eq!(grid.sessions.get(&1), Some(&(first, a)));
+        assert!(!grid.can_detach());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn round_trip_preserves_terminal_and_routes_events_to_new_tab() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let terminal = Terminal::new(
+            2,
+            tx,
+            Config::default(),
+            Options {
+                shell: Some(tty::Shell::new("/bin/cat".into(), vec![])),
+                ..Default::default()
+            },
+            &AppConfig::default(),
+            Colors::default(),
+            None,
+            None,
+        )
+        .unwrap();
+        let handle = TerminalHandle::new(Mutex::new(terminal));
+        let mut main = TerminalPaneGrid::new(window::Id::unique());
+        let mut detached = TerminalPaneGrid::new(window::Id::unique());
+        let origin = main.focused();
+        let target = detached.focused();
+        let tabs = main.active_mut().unwrap();
+        let a = tabs.insert().activate().id();
+        let b = tabs.insert().text("running").activate().id();
+        tabs.data_set(b, handle.clone());
+        main.sessions.insert(1, (origin, a));
+        main.sessions.insert(2, (origin, b));
+
+        assert_eq!(
+            main.move_active_to(Some(&mut detached), target),
+            Some(false)
+        );
+        assert_eq!(main.active().unwrap().active(), a);
+        assert!(!main.sessions.contains_key(&2));
+        assert_eq!(
+            detached.sessions[&2],
+            (target, detached.active().unwrap().active())
+        );
+
+        assert_eq!(detached.move_active_to(Some(&mut main), origin), Some(true));
+        assert!(detached.sessions.is_empty());
+        let tabs = main.active().unwrap();
+        let moved = tabs.active();
+        assert_ne!(moved, b);
+        assert_eq!(main.sessions[&2], (origin, moved));
+        assert_eq!(tabs.text(moved), Some("running"));
+        assert!(TerminalHandle::ptr_eq(
+            tabs.data::<TerminalHandle>(moved).unwrap(),
+            &handle
+        ));
     }
 }
