@@ -100,7 +100,7 @@ impl IndexMut<NamedColor> for Colors {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct Cell {
     pub c: char,
     pub fg: Color,
@@ -110,7 +110,7 @@ pub struct Cell {
     pub extra: Option<Box<Extra>>,
 }
 
-#[derive(Default, Clone)]
+#[derive(Default, Clone, PartialEq)]
 pub struct Extra {
     pub combining: Vec<char>,
     pub link: Option<Arc<str>>,

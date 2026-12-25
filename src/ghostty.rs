@@ -14,6 +14,10 @@ use cosmic::iced::core::{
     renderer::Renderer as _,
 };
 use regex::Regex;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::{
     collections::HashMap, ffi::c_void, io, ops::RangeInclusive, ptr::NonNull, sync::OnceLock,
 };
@@ -71,6 +75,8 @@ unsafe extern "C" {
     fn ct_scroll(g: Raw, row: usize);
     fn ct_clear_history(g: Raw);
     fn ct_colors(g: Raw, colors: *const [u8; 3]);
+    fn ct_dirty_rows(g: Raw, dirty: *mut u8, count: usize) -> bool;
+    fn ct_clean(g: Raw) -> bool;
     fn ct_frame(g: Raw, x: *mut u16, y: *mut u16, style: *mut u32) -> bool;
     fn ct_next(g: Raw, p: *mut Placement) -> bool;
     fn ct_row(g: Raw, row: u32, cells: *mut GridCell, cols: usize, wrap: *mut bool) -> bool;
@@ -99,7 +105,7 @@ unsafe extern "C" fn ct_event(ctx: Raw, kind: u32, bytes: *const u8, len: usize)
     });
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Cursor {
     pub point: Point,
     pub shape: CursorShape,
@@ -108,6 +114,7 @@ pub struct Cursor {
 
 pub struct Screen {
     raw: NonNull<c_void>,
+    mouse_tracking: Arc<AtomicBool>,
     events: Box<EventProxy>,
     cols: usize,
     rows: usize,
@@ -116,6 +123,10 @@ pub struct Screen {
     pub cursor: Cursor,
     pub selection: Option<Selection>,
     cells: Vec<Cell>,
+    refreshed_rows: Vec<u8>,
+    viewport: Option<(usize, usize, bool)>,
+    #[cfg(test)]
+    rows_read: usize,
     first: i32,
 }
 
@@ -151,6 +162,7 @@ impl Screen {
         let mut screen = Self {
             raw,
             events,
+            mouse_tracking: Arc::default(),
             pressed: Default::default(),
             cols: 0,
             rows: 0,
@@ -162,6 +174,10 @@ impl Screen {
             },
             selection: None,
             cells: vec![],
+            refreshed_rows: vec![],
+            viewport: None,
+            #[cfg(test)]
+            rows_read: 0,
             first: 0,
         };
         if !screen.resize(size) {
@@ -193,6 +209,8 @@ impl Screen {
         } {
             return false;
         }
+        self.viewport = None;
+        self.sync_mouse_tracking();
         self.cols = cols.into();
         self.rows = rows.into();
         true
@@ -204,6 +222,7 @@ impl Screen {
             .as_ref()
             .map(|_| (self.bar().0, self.alternate()));
         unsafe { ct_write(self.raw.as_ptr(), bytes.as_ptr(), bytes.len()) };
+        self.sync_mouse_tracking();
         if !self.pressed.is_empty() && !unsafe { ct_kitty_keyboard(self.raw.as_ptr()) } {
             self.reset_keys();
         }
@@ -253,6 +272,20 @@ impl Screen {
             self.pressed.insert(stroke.physical);
         }
         Some(bytes)
+    }
+
+    // Pointer motion can arrive faster than the PTY writer releases the
+    // fair mutex. Publish tracking changes at the end of each VT write so
+    // ordinary hover does not queue behind a whole screen of output.
+    pub fn mouse_tracking(&self) -> Arc<AtomicBool> {
+        self.mouse_tracking.clone()
+    }
+
+    fn sync_mouse_tracking(&self) {
+        let enabled = [1000, 1002, 1003]
+            .into_iter()
+            .any(|mode| unsafe { ct_mode(self.raw.as_ptr(), mode) });
+        self.mouse_tracking.store(enabled, Ordering::Release);
     }
 
     pub fn mode(&self) -> TermMode {
@@ -320,7 +353,7 @@ impl Screen {
         buf
     }
 
-    fn read_row(&self, row: u32, scratch: &mut [GridCell], cells: &mut Vec<Cell>) {
+    fn read_row(&self, row: u32, scratch: &mut [GridCell], cells: &mut Vec<Cell>) -> bool {
         let mut wrap = false;
         if !unsafe {
             ct_row(
@@ -332,7 +365,7 @@ impl Screen {
             )
         } {
             cells.resize(cells.len() + self.cols, Cell::default());
-            return;
+            return false;
         }
         for (x, c) in scratch.iter().enumerate() {
             let mut cell = c.to_cell();
@@ -372,25 +405,61 @@ impl Screen {
         if wrap && let Some(last) = cells.last_mut() {
             last.flags.insert(Flags::WRAPLINE);
         }
+        true
     }
 
-    pub fn refresh(&mut self, size: Size) -> Frame {
-        let (history, offset) = self.bar();
-        self.first = -(offset as i32);
+    // Report raw cell changes separately from cursor and selection overlays.
+    fn refresh_cells(&mut self, history: usize, offset: usize, valid: bool) {
+        let raw = self.raw.as_ptr();
+        let viewport = (history, offset, self.alternate());
+        let mut dirty = std::mem::take(&mut self.refreshed_rows);
+        dirty.clear();
+        dirty.resize(self.rows, 0);
+        let incremental = valid
+            && self.viewport == Some(viewport)
+            && unsafe { ct_dirty_rows(raw, dirty.as_mut_ptr(), dirty.len()) };
         let mut cells = std::mem::take(&mut self.cells);
-        cells.clear();
-        let mut scratch = vec![GridCell::default(); self.cols];
-        for i in 0..self.rows {
-            self.read_row((history - offset + i) as u32, &mut scratch, &mut cells);
+        let mut complete = valid;
+        #[cfg(test)]
+        {
+            self.rows_read = 0;
         }
+        if !incremental {
+            cells.clear();
+            dirty.fill(1);
+        }
+        let mut scratch = vec![GridCell::default(); self.cols];
+        let mut row = Vec::new();
+        for (i, &flag) in dirty.iter().enumerate() {
+            if flag == 0 {
+                continue;
+            }
+            #[cfg(test)]
+            {
+                self.rows_read += 1;
+            }
+            let index = (history - offset + i) as u32;
+            if incremental {
+                row.clear();
+                complete &= self.read_row(index, &mut scratch, &mut row);
+                cells[i * self.cols..(i + 1) * self.cols].swap_with_slice(&mut row);
+            } else {
+                complete &= self.read_row(index, &mut scratch, &mut cells);
+            }
+        }
+        self.refreshed_rows = dirty;
         self.cells = cells;
+        self.viewport = (complete && unsafe { ct_clean(raw) }).then_some(viewport);
+    }
+
+    fn begin_frame(&self) -> (bool, Cursor) {
         let (mut x, mut y, mut style) = (0, 0, 4);
         let raw = self.raw.as_ptr();
         let ok = unsafe { ct_frame(raw, &mut x, &mut y, &mut style) };
         let mut color = [0; 3];
         let override_color = unsafe { ct_cursor_color(raw, &mut color) };
         let [r, g, b] = color;
-        self.cursor = Cursor {
+        let cursor = Cursor {
             color: override_color.then_some(Rgb { r, g, b }),
             point: Point::new(Line(y.into()), Column(x.into())),
             shape: match style {
@@ -401,6 +470,58 @@ impl Screen {
                 _ => CursorShape::Hidden,
             },
         };
+        (ok, cursor)
+    }
+
+    // A repeated PTY chunk may still move the cursor, scroll, or change
+    // styles. Only suppress a wakeup after comparing the actual viewport.
+    // Leave dirty flags intact on a mismatch for the next GUI refresh.
+    pub fn unchanged_text_frame(&mut self) -> bool {
+        let (history, offset) = self.bar();
+        if self.viewport != Some((history, offset, self.alternate()))
+            || self.selection.is_some()
+            || !self.cache.is_empty()
+        {
+            return false;
+        }
+        let raw = self.raw.as_ptr();
+        let (ok, cursor) = self.begin_frame();
+        if !ok {
+            self.viewport = None;
+            return false;
+        }
+        if cursor != self.cursor || unsafe { ct_next(raw, &mut Placement::default()) } {
+            return false;
+        }
+        let mut dirty = vec![0u8; self.rows];
+        if !unsafe { ct_dirty_rows(raw, dirty.as_mut_ptr(), dirty.len()) }
+            || dirty.iter().filter(|&&b| b != 0).count() > 4
+        {
+            return false;
+        }
+        let mut row = Vec::new();
+        let mut scratch = vec![GridCell::default(); self.cols];
+        for (i, flag) in dirty.into_iter().enumerate() {
+            if flag == 0 {
+                continue;
+            }
+            row.clear();
+            if !self.read_row((history - offset + i) as u32, &mut scratch, &mut row)
+                || row != self.cells[i * self.cols..(i + 1) * self.cols]
+            {
+                return false;
+            }
+        }
+        unsafe { ct_clean(raw) }
+    }
+
+    pub fn refresh(&mut self, size: Size) -> Frame {
+        let (history, offset) = self.bar();
+        self.first = -(offset as i32);
+        let raw = self.raw.as_ptr();
+        let (ok, cursor) = self.begin_frame();
+        self.refresh_cells(history, offset, ok);
+        self.cursor = cursor;
         if !ok {
             return Frame::default();
         }
@@ -540,10 +661,6 @@ impl GridCell {
 }
 
 pub type Match = RangeInclusive<Point>;
-pub struct Indexed<'a> {
-    pub point: Point,
-    pub cell: &'a Cell,
-}
 pub enum SelectionType {
     Simple,
     Semantic,
@@ -613,14 +730,17 @@ impl LogicalLine {
 }
 
 impl Screen {
-    pub fn display_iter(&self) -> impl Iterator<Item = Indexed<'_>> {
-        self.cells.iter().enumerate().map(|(i, cell)| Indexed {
-            cell,
-            point: Point::new(
-                Line(self.first + (i / self.cols) as i32),
-                Column(i % self.cols),
-            ),
-        })
+    pub fn display_rows(&self) -> impl ExactSizeIterator<Item = (Line, bool, &[Cell])> {
+        self.cells
+            .chunks_exact(self.cols)
+            .enumerate()
+            .map(|(i, cells)| {
+                (
+                    Line(self.first + i as i32),
+                    self.refreshed_rows[i] != 0,
+                    cells,
+                )
+            })
     }
 
     pub fn cell(&self, p: Point) -> Option<&Cell> {
@@ -942,6 +1062,155 @@ mod tests {
             .unwrap(),
             rx,
         )
+    }
+
+    #[test]
+    fn published_mouse_modes_follow_split_writes_and_reset() {
+        let (mut g, _) = session();
+        let tracking = g.mouse_tracking();
+        assert!(!tracking.load(Ordering::Acquire));
+        for mode in [1000, 1002, 1003] {
+            for b in format!("\x1b[?{mode}h").bytes() {
+                g.write(&[b]);
+                assert_eq!(
+                    tracking.load(Ordering::Acquire),
+                    g.mode().intersects(TermMode::MOUSE_MODE)
+                );
+            }
+            assert!(tracking.load(Ordering::Acquire));
+            g.write(format!("\x1b[?{mode}l").as_bytes());
+            assert!(!tracking.load(Ordering::Acquire));
+        }
+        g.write(b"\x1b[?1003h\x1bc");
+        assert!(!tracking.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn identical_output_is_checked_against_screen_state() {
+        let (mut g, _) = session();
+        assert!(!g.unchanged_text_frame());
+        g.write(b"\r42");
+        g.refresh(SIZE);
+        g.write(b"\r42");
+        assert!(g.unchanged_text_frame());
+        for text in [
+            b"\r43".as_slice(),
+            b"\r\x1b[31m43",
+            b"\r",
+            b"\x1b[?25l",
+            b"\x1b[?1049h",
+        ] {
+            g.write(text);
+            assert!(!g.unchanged_text_frame());
+            verify_refresh(&mut g);
+        }
+    }
+
+    #[test]
+    fn refresh_only_reads_changed_rows() {
+        let (mut g, _) = session();
+        g.refresh(SIZE);
+        assert_eq!(g.rows_read, g.rows);
+        g.refresh(SIZE);
+        assert_eq!(g.rows_read, 0);
+        g.write(b"42");
+        g.refresh(SIZE);
+        assert_eq!(g.rows_read, 1);
+        assert_eq!(g.cells[1].c, '2');
+    }
+
+    fn verify_refresh(g: &mut Screen) {
+        g.refresh(SIZE);
+        let (history, offset) = g.bar();
+        for (i, row) in g.cells.chunks(g.cols).enumerate() {
+            let reference = g.row(history, i as i32 - offset as i32);
+            assert!(row == reference, "cached cells differ on row {i}");
+        }
+    }
+
+    #[test]
+    fn repeated_writes_can_scroll_or_move_the_cursor() {
+        let (mut g, _) = session();
+        for _ in 0..12 {
+            g.write(b"x");
+            assert!(!g.unchanged_text_frame());
+            verify_refresh(&mut g);
+        }
+        // Rotate the scrollback pages and continue updating the viewport.
+        for i in 0..1500 {
+            g.write(format!("\r\n{i}").as_bytes());
+            if i % 100 == 0 || i > 1450 {
+                verify_refresh(&mut g);
+            }
+        }
+        g.write(b"\r\nend");
+        verify_refresh(&mut g);
+        g.write(b"\r\nend");
+        assert!(!g.unchanged_text_frame());
+        verify_refresh(&mut g);
+    }
+
+    #[test]
+    fn cached_viewport_matches_full_reads() {
+        let (mut g, _) = session();
+        for text in [
+            "first\r\nsecond",
+            "\x1b[1;1H\x1b[31m界e\u{301}",
+            "\x1b[0m\x1b[2;1H\x1b]8;;https://example.org\x07link\x1b]8;;\x07",
+            "\x1b[1;1H\x1b[L",
+            "\x1b[2;1H\x1b[M",
+            "\x1b[?1049h",
+            "other",
+            "\x1b[?1049l",
+            "\x1b[2J",
+            "one\r\ntwo\r\nthree\r\nfour\r\nfive\r\nsix",
+        ] {
+            g.write(text.as_bytes());
+            verify_refresh(&mut g);
+        }
+        g.scroll_display(TerminalScroll::Top);
+        verify_refresh(&mut g);
+        g.write(b"\r\nmore");
+        verify_refresh(&mut g);
+        g.scroll_display(TerminalScroll::Bottom);
+        verify_refresh(&mut g);
+        g.resize(
+            Size {
+                width: 64,
+                height: 80,
+                ..SIZE
+            }
+            .into(),
+        );
+        verify_refresh(&mut g);
+        g.clear_history();
+        verify_refresh(&mut g);
+    }
+
+    #[test]
+    #[ignore = "local refresh microbenchmark"]
+    fn bench_refresh() {
+        let size = Size {
+            width: 1840,
+            height: 1920,
+            ..SIZE
+        };
+        for force in [true, false] {
+            let (mut g, _) = session();
+            g.resize(size.into());
+            g.refresh(size);
+            let start = std::time::Instant::now();
+            let mut rows = 0;
+            for i in 0..400 {
+                g.write(if i % 2 == 0 { b"\r12" } else { b"\r34" });
+                if force {
+                    g.viewport = None;
+                }
+                std::hint::black_box(g.refresh(size));
+                rows += g.rows_read;
+            }
+            eprintln!("force={force} rows={rows} elapsed={:?}", start.elapsed());
+        }
     }
 
     #[test]

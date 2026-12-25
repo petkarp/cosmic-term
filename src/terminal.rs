@@ -18,6 +18,7 @@ use parking_lot::FairMutex;
 use regex::Regex as RegexSearch;
 use std::{
     borrow::Cow,
+    cell::OnceCell,
     collections::HashMap,
     fs, io, mem,
     path::PathBuf,
@@ -350,12 +351,13 @@ pub struct Terminal {
     pub profile_id_opt: Option<ProfileId>,
     pub tab_title_override: Option<String>,
     pub term: Arc<FairMutex<Screen>>,
-    pub url_regex_search: RegexSearch,
-    pub regex_matches: Vec<Match>,
+    url_regex_search: RegexSearch,
+    regex_matches: OnceCell<Vec<Match>>,
     pub active_regex_match: Option<Match>,
     pub active_hyperlink_id: Option<String>,
     bold_font_weight: Weight,
     buffer: Arc<Buffer>,
+    cached_cursor_line: Option<Line>,
     is_focused: bool,
     colors: Colors,
     default_attrs: Attrs<'static>,
@@ -363,6 +365,7 @@ pub struct Terminal {
     mouse_reporter: MouseReporter,
     notifier: Notifier,
     wakeup_pending: Arc<AtomicBool>,
+    mouse_tracking: Arc<AtomicBool>,
     search_regex_opt: Option<RegexSearch>,
     search_value: String,
     shell_pid: Option<u32>,
@@ -437,15 +440,17 @@ impl Terminal {
         )?));
         let pty = tty::open(&options, size.into())?;
         let shell_pid = Some(pty.child.id());
+        let mouse_tracking = term.lock().mouse_tracking();
         let notifier = crate::pty::spawn(pty, term.clone(), event_proxy, options.drain_on_exit)?;
         Ok(Self {
             graphics: Frame::default(),
             active_regex_match: None,
             active_hyperlink_id: None,
             url_regex_search: url_regex_search(),
-            regex_matches: Vec::new(),
+            regex_matches: OnceCell::new(),
             bold_font_weight: Weight(bold_font_weight),
             buffer: Arc::new(buffer),
+            cached_cursor_line: None,
             colors,
             context_menu: None,
             default_attrs,
@@ -455,6 +460,7 @@ impl Terminal {
             needs_update: true,
             notifier,
             wakeup_pending,
+            mouse_tracking,
             profile_id_opt,
             search_regex_opt: None,
             search_value: String::new(),
@@ -527,6 +533,10 @@ impl Terminal {
 
     pub fn set_redraw(&mut self, redraw: bool) {
         self.with_buffer_mut(|buffer| buffer.set_redraw(redraw));
+    }
+
+    pub fn mouse_tracking(&self) -> bool {
+        self.mouse_tracking.load(Ordering::Acquire)
     }
 
     pub fn ack_wakeup(&self) {
@@ -712,6 +722,9 @@ impl Terminal {
         // WINDOW_BG changes
         let default_colors_updated = self.update_default_colors(config);
 
+        if update || default_colors_updated {
+            self.cached_cursor_line = None;
+        }
         if update_cell_size {
             self.update_cell_size();
         } else if update || default_colors_updated {
@@ -729,6 +742,7 @@ impl Terminal {
         let updated = new_default_metadata != self.metadata_set[curr_metada_idx];
 
         if updated {
+            self.cached_cursor_line = None;
             self.metadata_set.clear();
             let (default_metadata_idx, _) = self.metadata_set.insert_full(new_default_metadata);
 
@@ -744,6 +758,7 @@ impl Terminal {
     }
 
     pub fn update_cell_size(&mut self) {
+        self.cached_cursor_line = None;
         let default_attrs = self.default_attrs.clone();
         let (cell_width, cell_height) = {
             let mut font_system = font_system().write().unwrap();
@@ -771,6 +786,13 @@ impl Terminal {
         self.update();
     }
 
+    pub fn update_if_needed(&mut self) {
+        if self.needs_update {
+            self.update();
+            self.needs_update = false;
+        }
+    }
+
     pub fn update(&mut self) -> bool {
         self.ack_wakeup();
         // LEFT‑TO‑RIGHT ISOLATE character.
@@ -781,96 +803,112 @@ impl Terminal {
 
         let instant = Instant::now();
 
-        // Only keep default
-        self.metadata_set.truncate(1);
-
-        //TODO: is redraw needed after all events?
-        //TODO: use LineDamageBounds
         {
             let buffer = Arc::make_mut(&mut self.buffer);
-
-            let mut line_i = 0;
-            let mut last_point = None;
-            let mut text = String::from(LRI);
+            let mut term = self.term.lock();
+            self.graphics = term.refresh(self.size);
+            self.regex_matches.take();
+            let selection = term.selected();
+            let overlays = selection.is_some()
+                || self.active_regex_match.is_some()
+                || self.active_hyperlink_id.is_some();
+            let rows = term.display_rows().len();
+            // Reused lines reference metadata by index. Compact only when rebuilding
+            // all lines, including after a true-color workload grows the palette.
+            let previous = self.cached_cursor_line;
+            let rebuild = previous.is_none()
+                || overlays
+                || buffer.lines.len() != rows
+                || self.metadata_set.len() > 4096;
+            if rebuild {
+                self.metadata_set.truncate(1);
+            }
+            self.cached_cursor_line = (!overlays).then_some(term.cursor.point.line);
+            let mut text = String::new();
             let mut attrs_list = AttrsList::new(&self.default_attrs);
-            {
-                let mut term = self.term.lock();
-                self.graphics = term.refresh(self.size);
-                self.regex_matches = term.urls(&self.url_regex_search);
-                let selection = term.selected();
-                for indexed in term.display_iter() {
-                    if indexed.point.line != last_point.unwrap_or(indexed.point).line {
-                        while line_i >= buffer.lines.len() {
-                            buffer.lines.push(BufferLine::new(
-                                "",
-                                LineEnding::default(),
-                                AttrsList::new(&self.default_attrs),
-                                Shaping::Advanced,
-                            ));
-                            buffer.set_redraw(true);
-                        }
-
-                        if buffer.lines[line_i].set_text(
-                            text.clone(),
-                            LineEnding::default(),
-                            attrs_list.clone(),
-                        ) {
-                            buffer.set_redraw(true);
-                        }
-                        line_i += 1;
-
-                        text.clear();
-                        text.push(LRI);
-                        attrs_list.clear_spans();
-                    }
-                    //TODO: use indexed.point.column?
-
+            for (line_i, (line, dirty, cells)) in term.display_rows().enumerate() {
+                if !rebuild && !dirty && Some(line) != previous && line != term.cursor.point.line {
+                    continue;
+                }
+                text.clear();
+                text.push(LRI);
+                attrs_list.clear_spans();
+                // Default padding is already painted by the widget background.
+                // Keep the grid intact for mouse hit testing, copying and search.
+                let cells = if overlays {
+                    cells
+                } else {
+                    let end = cells
+                        .iter()
+                        .rposition(|c| *c != crate::screen::Cell::default())
+                        .map_or(0, |i| i + 1);
+                    let cursor_end = if line == term.cursor.point.line
+                        && self.is_focused
+                        && term.cursor.shape == CursorShape::Block
+                    {
+                        term.cursor.point.column.0 + 1
+                    } else {
+                        0
+                    };
+                    &cells[..end.max(cursor_end).min(cells.len())]
+                };
+                for (column, cell) in cells.iter().enumerate() {
+                    let point = Point::new(line, Column(column));
                     //TODO: skip leading spacer?
-                    if indexed.cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                    if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
                         // Skip wide spacers (cells after wide characters)
                         continue;
                     }
 
                     let start = text.len();
-                    text.push(match indexed.cell.c {
+                    text.push(match cell.c {
                         '\t' => ' ',
                         c => c,
                     });
-                    if let Some(zerowidth) = indexed.cell.zerowidth() {
+                    if let Some(zerowidth) = cell.zerowidth() {
                         for &c in zerowidth {
                             text.push(c);
                         }
                     }
-                    let end = text.len();
-
+                    // Plain text already inherits these attributes from the line.
+                    // Avoid resolving colors and interning identical metadata per cell.
+                    if !overlays
+                        && point != term.cursor.point
+                        && cell.flags.is_empty()
+                        && cell.fg == Color::Named(NamedColor::Foreground)
+                        && cell.bg == Color::Named(NamedColor::Background)
+                        && cell.underline.is_none()
+                    {
+                        continue;
+                    }
                     let mut attrs = self.default_attrs.clone();
 
-                    let cell_fg = if indexed.cell.flags.contains(Flags::DIM) {
-                        as_dim(indexed.cell.fg)
-                    } else if self.use_bright_bold && indexed.cell.flags.contains(Flags::BOLD) {
-                        as_bright(indexed.cell.fg)
+                    let cell_fg = if cell.flags.contains(Flags::DIM) {
+                        as_dim(cell.fg)
+                    } else if self.use_bright_bold && cell.flags.contains(Flags::BOLD) {
+                        as_bright(cell.fg)
                     } else {
-                        indexed.cell.fg
+                        cell.fg
                     };
 
-                    let (mut fg, mut bg) = if indexed.cell.flags.contains(Flags::INVERSE) {
+                    let (mut fg, mut bg) = if cell.flags.contains(Flags::INVERSE) {
                         (
-                            convert_color(&self.colors, indexed.cell.bg),
+                            convert_color(&self.colors, cell.bg),
                             convert_color(&self.colors, cell_fg),
                         )
                     } else {
                         (
                             convert_color(&self.colors, cell_fg),
-                            convert_color(&self.colors, indexed.cell.bg),
+                            convert_color(&self.colors, cell.bg),
                         )
                     };
 
-                    if indexed.cell.flags.contains(Flags::HIDDEN) {
+                    if cell.flags.contains(Flags::HIDDEN) {
                         fg = bg;
                     }
 
                     // Change color if cursor
-                    if indexed.point == term.cursor.point
+                    if point == term.cursor.point
                         && term.cursor.shape == CursorShape::Block
                         && self.is_focused
                     {
@@ -902,7 +940,7 @@ impl Terminal {
                     // Change color if selected
                     if selection
                         .as_ref()
-                        .is_some_and(|range| range.contains(&indexed.point))
+                        .is_some_and(|range| range.contains(&point))
                     {
                         mem::swap(&mut fg, &mut bg);
                     }
@@ -910,35 +948,29 @@ impl Terminal {
                     // Convert foreground to linear
                     attrs = attrs.color(fg);
 
-                    let underline_color = indexed
-                        .cell
+                    let underline_color = cell
                         .underline
                         .map(|c| convert_color(&self.colors, c))
                         .unwrap_or(fg);
 
-                    let mut flags = indexed.cell.flags;
+                    let mut flags = cell.flags;
 
                     if let Some(active_match) = &self.active_regex_match
-                        && active_match.contains(&indexed.point)
+                        && active_match.contains(&point)
                     {
                         flags |= Flags::UNDERLINE;
                     }
                     if let Some(active_id) = &self.active_hyperlink_id {
-                        let mut matches_active = indexed
-                            .cell
-                            .hyperlink()
-                            .is_some_and(|link| link == active_id);
+                        let mut matches_active =
+                            cell.hyperlink().is_some_and(|link| link == active_id);
                         if !matches_active
-                            && indexed.cell.flags.intersects(
+                            && cell.flags.intersects(
                                 Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER,
                             )
-                            && indexed.point.column.0 > 0
+                            && point.column.0 > 0
                         {
                             matches_active = term
-                                .cell(Point::new(
-                                    indexed.point.line,
-                                    Column(indexed.point.column.0 - 1),
-                                ))
+                                .cell(Point::new(point.line, Column(point.column.0 - 1)))
                                 .and_then(|cell| cell.hyperlink())
                                 .is_some_and(|link| link == active_id);
                         }
@@ -954,42 +986,36 @@ impl Terminal {
                     attrs = attrs.metadata(meta_idx);
 
                     //TODO: more flags
-                    if indexed.cell.flags.contains(Flags::BOLD) {
+                    if cell.flags.contains(Flags::BOLD) {
                         attrs = attrs.weight(self.bold_font_weight);
-                    } else if indexed.cell.flags.contains(Flags::DIM) {
+                    } else if cell.flags.contains(Flags::DIM) {
                         // if DIM and !BOLD
                         attrs = attrs.weight(self.dim_font_weight);
                     }
-                    if indexed.cell.flags.contains(Flags::ITALIC) {
+                    if cell.flags.contains(Flags::ITALIC) {
                         //TODO: automatically use fake italic
                         attrs = attrs.cache_key_flags(CacheKeyFlags::FAKE_ITALIC);
                     }
                     if attrs != attrs_list.defaults() {
-                        attrs_list.add_span(start..end, &attrs);
+                        attrs_list.add_span(start..text.len(), &attrs);
                     }
-
-                    last_point = Some(indexed.point);
+                }
+                if line_i == buffer.lines.len() {
+                    buffer.lines.push(BufferLine::new(
+                        "",
+                        LineEnding::default(),
+                        AttrsList::new(&self.default_attrs),
+                        Shaping::Advanced,
+                    ));
+                    buffer.set_redraw(true);
+                }
+                if buffer.lines[line_i].set_text(&text, LineEnding::default(), attrs_list.clone()) {
+                    buffer.set_redraw(true);
                 }
             }
-
-            //TODO: do not repeat!
-            while line_i >= buffer.lines.len() {
-                buffer.lines.push(BufferLine::new(
-                    "",
-                    LineEnding::default(),
-                    AttrsList::new(&self.default_attrs),
-                    Shaping::Advanced,
-                ));
-                buffer.set_redraw(true);
-            }
-
-            if buffer.lines[line_i].set_text(text, LineEnding::default(), attrs_list) {
-                buffer.set_redraw(true);
-            }
-            line_i += 1;
-
-            if buffer.lines.len() != line_i {
-                buffer.lines.truncate(line_i);
+            drop(term);
+            if buffer.lines.len() > rows {
+                buffer.lines.truncate(rows);
                 buffer.set_redraw(true);
             }
 
@@ -1004,6 +1030,16 @@ impl Terminal {
         log::debug!("buffer update {:?}", instant.elapsed());
 
         self.buffer.redraw()
+    }
+
+    // Most frames have no link interaction. Resolve URLs on the first hit
+    // test for this viewport and share the result across mouse events.
+    pub fn url_at(&self, location: Point) -> Option<Match> {
+        self.regex_matches
+            .get_or_init(|| self.term.lock().urls(&self.url_regex_search))
+            .iter()
+            .find(|bounds| bounds.contains(&location))
+            .cloned()
     }
 
     pub fn viewport_to_point(&self, point: Point<usize>) -> Point {
@@ -1093,6 +1129,78 @@ impl Terminal {
 mod tests {
     use super::*;
     use cosmic::iced::window;
+
+    #[test]
+    fn incremental_lines_match_a_full_rebuild() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut t = Terminal::new(
+            1,
+            tx,
+            Options {
+                shell: Some(tty::Shell::new(
+                    "/bin/sh".into(),
+                    vec!["-c".into(), "read -r line".into()],
+                )),
+                ..Default::default()
+            },
+            &AppConfig::default(),
+            Colors::default(),
+            None,
+            None,
+        )
+        .unwrap();
+        t.resize(400, 180);
+        let snapshot = |t: &Terminal| {
+            t.buffer
+                .lines
+                .iter()
+                .map(|line| {
+                    line.text()
+                        .char_indices()
+                        .map(|(i, c)| {
+                            let a = line.attrs_list().get_span(i);
+                            (c, a.color_opt, t.metadata_set[a.metadata].clone())
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        };
+        for input in [
+            "\x1b[H\x1b[41mred   \x1b[0m\x1b[3;9H",
+            "\x1b[2;3H猫e\u{301}",
+            "\x1b[4;1H\x1b[44mblue\x1b[0m",
+            "\x1b[1;1H\x1b[2K",
+            "\x1b[4;11H",
+            "\x1b[?25l",
+            "\x1b[2J",
+        ] {
+            t.term.lock().write(input.as_bytes());
+            t.update();
+            let partial = snapshot(&t);
+            if input.starts_with("\x1b[H") {
+                assert!(t.buffer.lines[0].text().ends_with("red   "));
+                assert!(t.buffer.lines[2].text().ends_with("         "));
+            }
+            t.cached_cursor_line = None;
+            t.update();
+            assert_eq!(snapshot(&t), partial, "{input:?}");
+        }
+        let start = Point::new(Line(0), Column(0));
+        t.term.lock().write(b"\x1b[Hhttps://example.org");
+        t.update();
+        assert!(t.regex_matches.get().is_none());
+        assert!(t.url_at(start).is_some());
+        t.select_all();
+        t.term.lock().selection = None;
+        t.update();
+        let cleared = snapshot(&t);
+        t.cached_cursor_line = None;
+        t.update();
+        assert_eq!(snapshot(&t), cleared);
+        t.term.lock().write(b"\x1b[2J");
+        t.update();
+        assert!(t.url_at(start).is_none());
+    }
 
     #[test]
     fn closing_a_background_pane_keeps_the_focused_session() {

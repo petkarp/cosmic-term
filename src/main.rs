@@ -45,7 +45,7 @@ use std::{
     path::PathBuf,
     process,
     rc::Rc,
-    sync::{LazyLock, Mutex, atomic::Ordering},
+    sync::{Arc, LazyLock, Mutex, atomic::Ordering},
 };
 use tokio::sync::mpsc;
 
@@ -354,6 +354,22 @@ impl MenuAction for Action {
     fn message(&self) -> Message {
         self.message(None)
     }
+}
+
+// Sending even a no-op application message makes iced redraw every window.
+// Ordinary typing is already handled by TerminalBox. Only forward shortcuts.
+fn needs_key_message(
+    capture: bool,
+    bindings: &[KeyBind],
+    modifiers: Modifiers,
+    physical: &Physical,
+    key: &Key,
+) -> bool {
+    capture
+        || matches!(key, Key::Named(Named::Escape | Named::Copy | Named::Paste))
+        || bindings
+            .iter()
+            .any(|binding| binding.matches(modifiers, key, Some(physical)))
 }
 
 /// Messages that are used specifically by our [`App`].
@@ -3609,6 +3625,19 @@ impl Application for App {
                     _ => None,
                 }?;
                 Some(Message::InWindow(id, Box::new(message)))
+            })
+            .with((
+                self.shortcut_capture.is_some(),
+                self.key_binds.keys().cloned().collect::<Arc<[_]>>(),
+            ))
+            .filter_map(|((capture, bindings), message)| {
+                if let Message::InWindow(_, inner) = &message
+                    && let Message::Key(modifiers, physical, key) = inner.as_ref()
+                    && !needs_key_message(capture, &bindings, *modifiers, physical, key)
+                {
+                    return None;
+                }
+                Some(message)
             }),
             Subscription::run_with(TypeId::of::<TerminalEventSubscription>(), |_| {
                 stream::channel(
@@ -3945,7 +3974,30 @@ fn pane_border(cosmic: &cosmic_theme::Theme, transparent: bool, show: bool) -> i
 
 #[cfg(test)]
 mod tests {
-    use super::{pane_border, pane_divider_color};
+    use super::{
+        Key, KeyBind, Modifiers, Named, Physical, needs_key_message, pane_border,
+        pane_divider_color,
+    };
+
+    #[test]
+    fn typing_filters_only_unbound_keys_outside_shortcut_capture() {
+        let physical = Physical::Code(cosmic::iced::keyboard::key::Code::KeyA);
+        let key = Key::Character("a".into());
+        let send = |capture, bindings: &[KeyBind], key: &Key| {
+            needs_key_message(capture, bindings, Modifiers::empty(), &physical, key)
+        };
+        assert!(!send(false, &[], &key));
+        assert!(send(true, &[], &key));
+        let bindings = [KeyBind {
+            modifiers: vec![],
+            key: key.clone(),
+        }];
+        assert!(send(false, &bindings, &key));
+        assert!(send(false, &bindings, &Key::Character("ф".into())));
+        for named in [Named::Escape, Named::Copy, Named::Paste] {
+            assert!(send(false, &[], &Key::Named(named)));
+        }
+    }
 
     #[test]
     fn pane_border_is_drawn_only_when_enabled() {

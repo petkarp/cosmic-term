@@ -189,6 +189,7 @@ fn run(
     let mut queue = VecDeque::new();
     let mut written = 0;
     let mut buffer = vec![0u8; 65536];
+    let mut previous = Vec::new();
     let mut deadline: Option<Instant> = None;
     loop {
         ready.clear();
@@ -222,10 +223,20 @@ fn run(
         };
         if ready.iter().any(|e| e.key == 0 && e.readable) || (exited && drain) {
             let mut total = 0;
+            let mut repeated = false;
             loop {
                 match pty.master.read(&mut buffer) {
                     Ok(0) => break,
                     Ok(n) => {
+                        // Only preflight a repeated, single small read. Never
+                        // skip parsing, including queries and mode changes.
+                        repeated = total == 0 && n <= 4096 && previous == buffer[..n];
+                        if !repeated {
+                            previous.clear();
+                            if total == 0 && n <= 4096 {
+                                previous.extend_from_slice(&buffer[..n]);
+                            }
+                        }
                         screen.lock().write(&buffer[..n]);
                         total += n;
                         if total >= buffer.len() && !(exited && drain) {
@@ -243,11 +254,13 @@ fn run(
                 }
             }
             if total > 0 {
-                if screen.lock().synchronized() {
+                let mut term = screen.lock();
+                if term.synchronized() {
                     deadline.get_or_insert_with(|| Instant::now() + Duration::from_millis(150));
                 } else {
-                    deadline = None;
-                    events.send_event(Event::Wakeup);
+                    if deadline.take().is_some() || !repeated || !term.unchanged_text_frame() {
+                        events.send_event(Event::Wakeup);
+                    }
                 }
             }
         }

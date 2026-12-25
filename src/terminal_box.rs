@@ -323,30 +323,9 @@ where
     ) -> layout::Node {
         let limits = limits.width(Length::Fill).height(Length::Fill);
 
-        let mut terminal = self.terminal.lock().unwrap();
-
-        //TODO: set size?
-
-        // Update if needed
-        if terminal.needs_update {
-            terminal.update();
-            terminal.needs_update = false;
-        }
-
-        // Calculate layout lines
-        terminal.with_buffer(|buffer| {
-            let mut layout_lines = 0;
-            for line in &buffer.lines {
-                if let Some(layout) = line.layout_opt() {
-                    layout_lines += layout.len()
-                }
-            }
-
-            let height = layout_lines as f32 * buffer.metrics().line_height;
-            let size = Size::new(limits.max().width, height);
-
-            layout::Node::new(limits.resolve(Length::Fill, Length::Fill, size))
-        })
+        // A terminal fills its pane. Defer PTY refresh and wakeup acknowledgement
+        // until redraw so repeated layout passes cannot starve presentation.
+        layout::Node::new(limits.resolve(Length::Fill, Length::Fill, Size::ZERO))
     }
 
     fn operate(
@@ -480,11 +459,8 @@ where
         // Ensure terminal is the right size
         terminal.resize(view_w as u32, view_h as u32);
 
-        // Update if needed
-        if terminal.needs_update {
-            terminal.update();
-            terminal.needs_update = false;
-        }
+        // A resize or an inactive widget can still need a refresh after RedrawRequested.
+        terminal.update_if_needed();
 
         // Render default background
         {
@@ -944,8 +920,9 @@ where
             }
         }
 
-        let is_app_cursor = terminal.term.lock().mode().contains(TermMode::APP_CURSOR);
-        let is_mouse_mode = terminal.term.lock().mode().intersects(TermMode::MOUSE_MODE);
+        let is_app_cursor = matches!(event, Event::Keyboard(_))
+            && terminal.term.lock().mode().contains(TermMode::APP_CURSOR);
+        let is_mouse_mode = terminal.mouse_tracking();
         match event {
             Event::Window(event) => match event {
                 cosmic::iced::window::Event::Focused => {
@@ -974,6 +951,8 @@ where
                             shell.request_redraw();
                         }
                     }
+                    // Refresh once per frame before computing the IME cursor rectangle.
+                    terminal.update_if_needed();
                     shell.request_input_method(&self.input_method(state, layout, &terminal));
                 }
                 cosmic::iced::window::Event::Unfocused => {
@@ -1490,15 +1469,15 @@ where
                         //TODO: better calculation of position
                         let col = x / terminal.size().cell_width;
                         let row = y / terminal.size().cell_height;
-                        let location = terminal.viewport_to_point(TermPoint::new(
-                            row as usize,
-                            TermColumn(col as usize),
-                        ));
-                        update_active_regex_match(
-                            &mut terminal,
-                            Some(location),
-                            Some(&state.modifiers),
-                        );
+                        // Without Ctrl only stale highlights need clearing.
+                        // Translating a cell into scrollback locks the busy PTY.
+                        let location = state.modifiers.contains(Modifiers::CTRL).then(|| {
+                            terminal.viewport_to_point(TermPoint::new(
+                                row as usize,
+                                TermColumn(col as usize),
+                            ))
+                        });
+                        update_active_regex_match(&mut terminal, location, Some(&state.modifiers));
                         Some((col, row))
                     } else {
                         None
@@ -1641,11 +1620,7 @@ fn get_hyperlink(
     if let Some(link) = osc8_hyperlink_at(terminal, location) {
         return Some(link);
     }
-    if let Some(match_) = terminal
-        .regex_matches
-        .iter()
-        .find(|bounds| bounds.contains(&location))
-    {
+    if let Some(match_) = terminal.url_at(location) {
         let term = terminal.term.lock();
         Some(term.bounds_to_string(*match_.start(), *match_.end()))
     } else {
@@ -1733,22 +1708,9 @@ fn update_active_regex_match(
         terminal.active_hyperlink_id = None;
         terminal.needs_update = true;
     }
-    if let Some(match_) = terminal
-        .regex_matches
-        .iter()
-        .find(|bounds| bounds.contains(&location))
-    {
-        'update: {
-            if let Some(active_match) = &terminal.active_regex_match
-                && active_match == match_
-            {
-                break 'update;
-            }
-            terminal.active_regex_match = Some(match_.clone());
-            terminal.needs_update = true;
-        }
-    } else if terminal.active_regex_match.is_some() {
-        terminal.active_regex_match = None;
+    let next_match = terminal.url_at(location);
+    if terminal.active_regex_match != next_match {
+        terminal.active_regex_match = next_match;
         terminal.needs_update = true;
     }
 }

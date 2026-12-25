@@ -11,6 +11,7 @@ typedef struct {
     GhosttyKeyEncoder encoder;
     GhosttyKeyEvent key;
     GhosttyRenderState state;
+    GhosttyRenderStateRowIterator rows;
     GhosttyRenderStateImageIterator iter;
 } Session;
 
@@ -100,6 +101,7 @@ static bool attributes(GhosttyTerminal term, void *ctx, GhosttyDeviceAttributes 
 void ct_free(Session *g) {
     if (g->key) ghostty_key_event_free(g->key);
     if (g->encoder) ghostty_key_encoder_free(g->encoder);
+    if (g->rows) ghostty_render_state_row_iterator_free(g->rows);
     if (g->iter) ghostty_render_state_image_iterator_free(g->iter);
     if (g->state) ghostty_render_state_free(g->state);
     if (g->term) ghostty_terminal_free(g->term);
@@ -126,6 +128,7 @@ Session *ct_new(void *ctx, uint16_t cols, uint16_t rows, size_t history) {
         ghostty_key_encoder_new(NULL, &g->encoder) ||
         ghostty_key_event_new(NULL, &g->key) ||
         ghostty_render_state_new(NULL, &g->state) ||
+        ghostty_render_state_row_iterator_new(NULL, &g->rows) ||
         ghostty_render_state_image_iterator_new(NULL, &g->iter)) {
         ct_free(g);
         return NULL;
@@ -214,6 +217,23 @@ void ct_colors(Session *g, const GhosttyColorRgb *colors) {
 
 bool ct_cursor_color(Session *g, GhosttyColorRgb *color) {
     return !ghostty_terminal_get(g->term, GHOSTTY_TERMINAL_DATA_COLOR_CURSOR, color);
+}
+
+// Caller provides a zeroed byte per viewport row. No overscan is enabled.
+bool ct_dirty_rows(Session *g, uint8_t *dirty, size_t count) {
+    if (count != g->size.rows ||
+        ghostty_render_state_get(g->state, GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR, &g->rows))
+        return false;
+    uint16_t y;
+    while (ghostty_render_state_row_iterator_next_dirty(g->rows, &y)) {
+        if (y >= count) return false;
+        dirty[y] = 1;
+    }
+    return true;
+}
+
+bool ct_clean(Session *g) {
+    return !ghostty_render_state_clean(g->state);
 }
 
 bool ct_frame(Session *g, uint16_t *x, uint16_t *y, unsigned *style) {
