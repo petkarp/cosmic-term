@@ -120,6 +120,7 @@ pub struct TerminalBox<'a, Message> {
     key_binds: &'a HashMap<KeyBind, Action>,
     sharp_corners: bool,
     disabled: bool,
+    initially_focused: bool,
 }
 
 impl<'a, Message> TerminalBox<'a, Message>
@@ -147,6 +148,7 @@ where
             on_window_unfocused: None,
             sharp_corners: false,
             disabled: false,
+            initially_focused: false,
         }
     }
 
@@ -231,6 +233,11 @@ where
         self
     }
 
+    pub fn initially_focused(mut self, focused: bool) -> Self {
+        self.initially_focused = focused;
+        self
+    }
+
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
         self
@@ -301,7 +308,7 @@ where
     }
 
     fn state(&self) -> tree::State {
-        tree::State::new(State::new())
+        tree::State::new(State::new(self.initially_focused && !self.disabled))
     }
 
     fn size(&self) -> Size<Length> {
@@ -1961,12 +1968,12 @@ pub struct State {
 
 impl State {
     /// Creates a new [`State`].
-    pub fn new() -> Self {
+    fn new(is_focused: bool) -> Self {
         Self {
             modifiers: Modifiers::empty(),
             click: None,
             dragging: None,
-            is_focused: false,
+            is_focused,
             scroll_pixels: 0.0,
             scroll_lines: 0.0,
             scrollbar_rect: Cell::new(Rectangle::default()),

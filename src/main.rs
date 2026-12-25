@@ -3766,6 +3766,9 @@ impl App {
             if let Some(terminal) = tab_model.data::<TerminalHandle>(entity) {
                 let mut terminal_box = terminal_box(terminal, &self.key_binds)
                     .id(terminal_id)
+                    // Closing the animated drawer can recreate the widget after
+                    // the focus task has run. Seed only the active pane on creation.
+                    .initially_focused(grid.focused() == pane && !grid.find)
                     .disabled(
                         self.core.main_window_id() == Some(grid.id) && self.core.show_context(),
                     )
