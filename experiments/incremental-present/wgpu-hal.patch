@@ -1,0 +1,140 @@
+--- a/src/vulkan/adapter.rs
++++ b/src/vulkan/adapter.rs
+@@ -1060,6 +1060,9 @@
+ 
+         // Require `VK_KHR_swapchain`
+         extensions.push(khr::swapchain::NAME);
++        if self.supports_extension(khr::incremental_present::NAME) {
++            extensions.push(khr::incremental_present::NAME);
++        }
+ 
+         if self.device_api_version < vk::API_VERSION_1_1 {
+             // Require `VK_KHR_maintenance1`
+--- a/src/vulkan/instance.rs
++++ b/src/vulkan/instance.rs
+@@ -462,7 +462,12 @@
+             unsafe { w_loader.create_wayland_surface(&info, None) }.expect("WaylandSurface failed")
+         };
+ 
+-        Ok(self.create_surface_from_vk_surface_khr(surface))
++        let mut native = crate::vulkan::swapchain::NativeSurface::from_vk_surface_khr(self, surface);
++        native.wayland = true;
++        Ok(super::Surface {
++            inner: ManuallyDrop::new(Box::new(native)),
++            swapchain: RwLock::new(None),
++        })
+     }
+ 
+     fn create_surface_android(
+--- a/src/vulkan/mod.rs
++++ b/src/vulkan/mod.rs
+@@ -196,6 +196,16 @@
+ }
+ 
+ impl Surface {
++    /// Set a one-shot hint relative to the preceding successful present.
++    /// Returns false for unsupported surfaces. A fresh token is required
++    /// even when the caller wants a full frame.
++    pub fn stage_damage(&self, current: u64, previous: u64, bounds: Option<[u32; 4]>) -> bool {
++        let mut guard = self.swapchain.write();
++        guard.as_mut()
++            .and_then(|chain| chain.as_any_mut().downcast_mut::<swapchain::NativeSwapchain>())
++            .is_some_and(|chain| chain.stage_damage(current, previous, bounds))
++    }
++
+     /// Returns the raw Vulkan surface handle.
+     ///
+     /// Returns `None` if the surface is a DXGI surface.
+--- a/src/vulkan/swapchain/native.rs
++++ b/src/vulkan/swapchain/native.rs
+@@ -14,6 +14,7 @@
+ };
+ 
+ pub(crate) struct NativeSurface {
++    pub(crate) wayland: bool,
+     raw: vk::SurfaceKHR,
+     functor: khr::surface::Instance,
+     instance: Arc<InstanceShared>,
+@@ -24,6 +25,7 @@
+         let functor = khr::surface::Instance::new(&instance.shared.entry, &instance.shared.raw);
+         Self {
+             raw,
++            wayland: false,
+             functor,
+             instance: Arc::clone(&instance.shared),
+         }
+@@ -273,6 +275,14 @@
+             next_acquire_index: 0,
+             present_semaphores,
+             next_present_time: None,
++            presented: 0,
++            staged: (0, None),
++            incremental: self.wayland
++                && device.shared.enabled_extensions.contains(&khr::incremental_present::NAME)
++                // SAFETY: this is the live native surface used for this swapchain.
++                && unsafe { self.functor.get_physical_device_surface_capabilities(
++                    device.shared.physical_device, self.raw
++                ) }.is_ok_and(|caps| caps.current_transform == vk::SurfaceTransformFlagsKHR::IDENTITY),
+         }))
+     }
+ 
+@@ -334,6 +344,9 @@
+     /// This must only be set if [`wgt::Features::VULKAN_GOOGLE_DISPLAY_TIMING`] is enabled, and
+     /// so the VK_GOOGLE_display_timing extension is present.
+     next_present_time: Option<vk::PresentTimeGOOGLE>,
++    incremental: bool,
++    presented: u64,
++    staged: (u64, Option<vk::RectLayerKHR>),
+ }
+ 
+ impl Swapchain for NativeSwapchain {
+@@ -577,6 +590,18 @@
+             vk_info
+         };
+ 
++        // Consume once and invalidate history on failed or suboptimal presents.
++        let (token, rect) = core::mem::take(&mut self.staged);
++        self.presented = 0;
++        let regions;
++        let mut incremental;
++        let vk_info = if rect.is_some() {
++            regions = [vk::PresentRegionKHR::default().rectangles(rect.as_slice())];
++            incremental = vk::PresentRegionsKHR::default().regions(&regions);
++            vk_info.push_next(&mut incremental)
++        } else {
++            vk_info
++        };
+         let suboptimal = {
+             profiling::scope!("vkQueuePresentKHR");
+             unsafe { self.functor.queue_present(queue.raw, &vk_info) }.map_err(|error| {
+@@ -589,6 +614,7 @@
+                 }
+             })?
+         };
++        if !suboptimal { self.presented = token; }
+         if suboptimal {
+             // We treat `VK_SUBOPTIMAL_KHR` as `VK_SUCCESS` on Android.
+             // On Android 10+, libvulkan's `vkQueuePresentKHR` implementation returns `VK_SUBOPTIMAL_KHR` if not doing pre-rotation
+@@ -610,6 +636,22 @@
+ }
+ 
+ impl NativeSwapchain {
++    pub(crate) fn stage_damage(&mut self, current: u64, previous: u64, bounds: Option<[u32; 4]>) -> bool {
++        if !self.incremental { return false; }
++        let size = self.config.extent;
++        let rect = bounds.and_then(|[x, y, w, h]| {
++            (previous != 0 && previous == self.presented && w > 0 && h > 0
++                && x.checked_add(w)? <= size.width && y.checked_add(h)? <= size.height)
++                .then_some(vk::RectLayerKHR {
++                    offset: vk::Offset2D { x: x as i32, y: y as i32 },
++                    extent: vk::Extent2D { width: w, height: h },
++                    layer: 0,
++                })
++        });
++        self.staged = (current, rect);
++        true
++    }
++
+     pub(crate) fn as_raw(&self) -> vk::SwapchainKHR {
+         self.raw
+     }

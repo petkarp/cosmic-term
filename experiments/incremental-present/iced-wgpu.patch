@@ -1,0 +1,423 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -23,6 +23,7 @@
+ #![cfg_attr(docsrs, feature(doc_cfg))]
+ #![allow(missing_docs)]
+ pub mod layer;
++mod damage;
+ pub mod primitive;
+ pub mod settings;
+ pub mod window;
+@@ -76,6 +77,7 @@
+ /// [`wgpu`]: https://github.com/gfx-rs/wgpu-rs
+ /// [`iced`]: https://github.com/iced-rs/iced
+ pub struct Renderer {
++    damage: damage::Tracker,
+     engine: Engine,
+ 
+     default_font: Font,
+@@ -107,6 +109,7 @@
+             default_font,
+             default_text_size,
+             layers: layer::Stack::new(),
++            damage: damage::Tracker::default(),
+ 
+             quad: quad::State::new(),
+             triangle: triangle::State::new(
+@@ -147,6 +150,9 @@
+         );
+ 
+         self.prepare(&mut encoder, viewport);
++        if self.damage.tracking {
++            self.damage.next = damage::Scene::capture(self, viewport, clear_color);
++        }
+         self.render(&mut encoder, target, clear_color, viewport);
+ 
+         self.quad.trim();
+@@ -410,6 +416,7 @@
+                     &layer.text,
+                     layer.bounds,
+                     Transformation::scale(scale_factor as f32),
++                    self.damage.tracking,
+                 );
+ 
+                 prepare_span.finish();
+@@ -748,6 +755,7 @@
+     }
+ 
+     fn reset(&mut self, new_bounds: Rectangle) {
++        self.damage.begin();
+         self.layers.reset(new_bounds);
+     }
+ 
+--- a/src/text.rs
++++ b/src/text.rs
+@@ -304,8 +304,8 @@
+ 
+ #[derive(Default)]
+ pub struct State {
+-    renderers: Vec<cryoglyph::TextRenderer>,
+-    prepare_layer: usize,
++    pub(crate) renderers: Vec<cryoglyph::TextRenderer>,
++    pub(crate) prepare_layer: usize,
+     cache: BufferCache,
+     storage: Storage,
+ }
+@@ -325,6 +325,7 @@
+         batch: &Batch,
+         layer_bounds: Rectangle,
+         layer_transformation: Transformation,
++        track_ink: bool,
+     ) {
+         let mut atlas = pipeline.atlas.write().expect("Write to text atlas");
+ 
+@@ -344,6 +345,7 @@
+                     }
+ 
+                     let renderer = &mut self.renderers[self.prepare_layer];
++                    renderer.track_ink(track_ink);
+                     let result = prepare(
+                         device,
+                         queue,
+--- a/src/quad.rs
++++ b/src/quad.rs
+@@ -1,5 +1,5 @@
+ mod gradient;
+-mod solid;
++pub(crate) mod solid;
+ 
+ use gradient::Gradient;
+ use solid::Solid;
+@@ -245,10 +245,10 @@
+ #[derive(Default, Debug)]
+ pub struct Batch {
+     /// The solid quads of the [`Layer`].
+-    solids: Vec<Solid>,
++    pub(crate) solids: Vec<Solid>,
+ 
+     /// The gradient quads of the [`Layer`].
+-    gradients: Vec<Gradient>,
++    pub(crate) gradients: Vec<Gradient>,
+ 
+     /// The quad order of the [`Layer`].
+     order: Order,
+--- a/src/image/mod.rs
++++ b/src/image/mod.rs
+@@ -223,6 +223,7 @@
+ 
+ #[derive(Default)]
+ pub struct State {
++    pub(crate) missing: bool,
+     layers: Vec<Layer>,
+     prepare_layer: usize,
+     nearest_instances: Vec<Instance>,
+@@ -356,6 +357,8 @@
+                             atlas_entry,
+                             &mut self.nearest_instances,
+                         );
++                    } else {
++                        self.missing = true;
+                     }
+                 }
+                 #[cfg(not(feature = "svg"))]
+@@ -404,6 +407,7 @@
+     }
+ 
+     pub fn trim(&mut self) {
++        self.missing = false;
+         for layer in &mut self.layers[..self.prepare_layer] {
+             layer.clear();
+         }
+--- a/src/window/compositor.rs
++++ b/src/window/compositor.rs
+@@ -370,6 +370,11 @@
+                 .texture
+                 .create_view(&wgpu::TextureViewDescriptor::default());
+ 
++            // The guard must not span wgpu submission or presentation.
++            // SAFETY: only touch the HAL swapchain's private damage metadata.
++            renderer.damage.tracking = renderer.damage.eligible() && unsafe {
++                surface.as_hal::<wgpu::hal::api::Vulkan>()
++            }.is_some_and(|s| s.stage_damage(0, 0, None));
+             let _submission = renderer.present(
+                 Some(background_color),
+                 frame.texture.format(),
+@@ -379,6 +384,15 @@
+ 
+             // Present the frame
+             on_pre_present();
++            if renderer.damage.tracking {
++                let (token, previous, rect) = renderer.damage.finish();
++                // SAFETY: no raw resource is retained. The guard drops before present.
++                if let Some(s) = unsafe { surface.as_hal::<wgpu::hal::api::Vulkan>() } {
++                    s.stage_damage(token, previous, rect);
++                }
++            } else {
++                renderer.damage.invalidate();
++            }
+             frame.present();
+ 
+             if suboptimal {
+--- /dev/null
++++ b/src/damage.rs
+@@ -0,0 +1,260 @@
++//! Conservative Linux Wayland presentation hints. The swapchain is still fully painted.
++use super::{
++    Color, Rectangle, Renderer, Viewport, image::Image, quad::solid::Solid,
++    text,
++};
++use cryoglyph::Ink;
++use std::sync::atomic::{AtomicU64, Ordering};
++
++#[derive(Debug, Clone, Copy, PartialEq)]
++pub(crate) struct Pane {
++    session: usize,
++    generation: u64,
++    bounds: Rectangle,
++    cursor: Option<Rectangle>,
++}
++
++#[derive(Default)]
++pub(crate) struct Tracker {
++    pane: Option<Pane>,
++    uncertain: bool,
++    pub tracking: bool,
++    previous: Option<Scene>,
++    pub next: Option<Scene>,
++    token: u64,
++}
++
++impl Renderer {
++    /// Called once per terminal, including ineligible panes.
++    pub fn terminal_damage(
++        &mut self,
++        session: usize,
++        generation: u64,
++        bounds: Rectangle,
++        cursor: Option<Rectangle>,
++        eligible: bool,
++    ) {
++        let d = &mut self.damage;
++        d.uncertain |= !eligible || d.pane.is_some();
++        d.pane = Some(Pane {
++            session,
++            generation,
++            bounds,
++            cursor,
++        });
++    }
++}
++impl Tracker {
++    pub fn begin(&mut self) {
++        self.pane = None;
++        self.uncertain = false;
++        self.next = None;
++    }
++    pub fn eligible(&self) -> bool {
++        !self.uncertain && self.pane.is_some()
++    }
++    pub fn invalidate(&mut self) {
++        self.previous = None;
++        self.token = 0;
++    }
++    pub fn finish(&mut self) -> (u64, u64, Option<[u32; 4]>) {
++        static NEXT: AtomicU64 = AtomicU64::new(1);
++        let before = self.token;
++        let rect = self
++            .previous
++            .as_ref()
++            .zip(self.next.as_ref())
++            .and_then(|(old, new)| old.diff(new));
++        self.previous = self.next.take();
++        self.token = NEXT.fetch_add(1, Ordering::Relaxed);
++        (self.token, before, rect)
++    }
++}
++
++struct Layer {
++    clip: Rectangle,
++    solids: Vec<Solid>,
++    images: Vec<Image>,
++    text: Vec<Vec<Ink>>,
++}
++
++pub(crate) struct Scene {
++    pane: Pane,
++    size: [u32; 2],
++    scale: f64,
++    background: Color,
++    layers: Vec<Layer>,
++}
++
++impl Scene {
++    pub fn capture(
++        renderer: &Renderer,
++        view: &Viewport,
++        clear: Option<Color>,
++    ) -> Option<Self> {
++        let pane = renderer.damage.pane?;
++        let scale = view.scale_factor();
++        let size = [view.physical_width(), view.physical_height()];
++        let full =
++            Rectangle::<f32>::from(Rectangle::with_size(view.physical_size()));
++        let mut layers = vec![];
++        let mut index = 0;
++        if renderer.image.missing {
++            return None;
++        }
++        for layer in renderer.layers.iter() {
++            if layer.is_empty()
++                || (layer.bounds * scale as f32)
++                    .intersection(&full)
++                    .and_then(Rectangle::snap)
++                    .is_none()
++            {
++                continue;
++            }
++            if !layer.triangles.is_empty()
++                || !layer.primitives.is_empty()
++                || !layer.quads.gradients.is_empty()
++                || layer
++                    .images
++                    .iter()
++                    .any(|i| matches!(i, Image::Raster { .. }))
++            {
++                return None;
++            }
++            let mut groups = vec![];
++            for item in &layer.text {
++                if !matches!(item, text::Item::Group { .. })
++                    || index >= renderer.text.prepare_layer
++                {
++                    return None;
++                }
++                groups.push(renderer.text.renderers[index].ink().to_vec());
++                index += 1;
++            }
++            layers.push(Layer {
++                clip: layer.bounds,
++                solids: layer.quads.solids.clone(),
++                images: layer.images.clone(),
++                text: groups,
++            });
++        }
++        if index != renderer.text.prepare_layer {
++            return None;
++        }
++        Some(Self {
++            pane,
++            size,
++            scale,
++            background: clear?,
++            layers,
++        })
++    }
++
++    fn diff(&self, new: &Self) -> Option<[u32; 4]> {
++        if self.size != new.size
++            || self.scale != new.scale
++            || self.background != new.background
++            || self.pane.session != new.pane.session
++            || self.pane.generation != new.pane.generation
++            || self.pane.bounds != new.pane.bounds
++            || self.layers.len() != new.layers.len()
++        {
++            return None;
++        }
++        let scale = self.scale as f32;
++        let pane = self.pane.bounds * scale;
++        let mut damage = None::<Rectangle>;
++        let mut add = |r: Rectangle| -> Option<()> {
++            if !r.x.is_finite()
++                || !r.y.is_finite()
++                || !r.width.is_finite()
++                || !r.height.is_finite()
++                || r.width <= 0.
++                || r.height <= 0.
++                || r.x < pane.x.floor()
++                || r.y < pane.y.floor()
++                || r.x + r.width > (pane.x + pane.width).ceil()
++                || r.y + r.height > (pane.y + pane.height).ceil()
++            {
++                return None;
++            }
++            damage = Some(damage.map_or(r, |prev| prev.union(&r)));
++            Some(())
++        };
++        for (old, new) in self.layers.iter().zip(&new.layers) {
++            if old.clip != new.clip
++                || old.images != new.images
++                || old.text.len() != new.text.len()
++            {
++                return None;
++            }
++            for quad in changed(&old.solids, &new.solids, |a, b| {
++                bytemuck::bytes_of(a) == bytemuck::bytes_of(b)
++            })? {
++                let q = quad.quad;
++                if q.shadow_blur_radius != 0.
++                    || q.shadow_offset != [0., 0.]
++                    || q.border_width != 0.
++                    || q.border_radius != [0.; 4]
++                {
++                    return None;
++                }
++                add(Rectangle {
++                    x: q.position[0],
++                    y: q.position[1],
++                    width: q.size[0],
++                    height: q.size[1],
++                } * scale)?;
++            }
++            for (a, b) in old.text.iter().zip(&new.text) {
++                for glyph in changed(a, b, PartialEq::eq)? {
++                    let [x, y, w, h] = glyph.rect;
++                    add(Rectangle {
++                        x: x as f32,
++                        y: y as f32,
++                        width: w as f32,
++                        height: h as f32,
++                    })?;
++                }
++            }
++        }
++        if self.pane.cursor != new.pane.cursor || damage.is_some() {
++            for cursor in
++                [self.pane.cursor, new.pane.cursor].into_iter().flatten()
++            {
++                let r = cursor * scale;
++                damage = Some(damage.map_or(r, |d| d.union(&r)));
++            }
++        }
++        // Physical ink already includes side bearings, ligatures and combining marks.
++        // Round outward and pad for snapped quad edges and antialiasing.
++        let r = damage?;
++        let [w, h] = self.size;
++        let x = (r.x.floor() - 2.).max(0.) as u32;
++        let y = (r.y.floor() - 2.).max(0.) as u32;
++        let right = ((r.x + r.width).ceil() + 2.).min(w as f32) as u32;
++        let bottom = ((r.y + r.height).ceil() + 2.).min(h as f32) as u32;
++        let (dx, dy) = (right.checked_sub(x)?, bottom.checked_sub(y)?);
++        (dx > 0
++            && dy > 0
++            && u64::from(dx) * u64::from(dy) * 4 < u64::from(w) * u64::from(h))
++        .then_some([x, y, dx, dy])
++    }
++}
++
++// Compare in paint order. Include removed as well as added primitives.
++fn changed<'a, T>(
++    mut a: &'a [T],
++    mut b: &'a [T],
++    eq: impl Fn(&T, &T) -> bool,
++) -> Option<impl Iterator<Item = &'a T>> {
++    while !a.is_empty() && !b.is_empty() && eq(&a[0], &b[0]) {
++        a = &a[1..];
++        b = &b[1..];
++    }
++    while !a.is_empty() && !b.is_empty() && eq(a.last()?, b.last()?) {
++        a = &a[..a.len() - 1];
++        b = &b[..b.len() - 1];
++    }
++    (a.len() + b.len() <= 128).then(|| a.iter().chain(b))
++}

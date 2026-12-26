@@ -1,0 +1,99 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -96,3 +96,6 @@
+ # cosmic-theme = { git = "https://github.com/pop-os/libcosmic//", branch = "theme-v2" }
+ # iced_futures = { git = "https://github.com/pop-os/libcosmic//", branch = "theme-v2" }
+ # iced_winit = { git = "https://github.com/pop-os/libcosmic//", branch = "theme-v2" }
++
++[patch.crates-io]
++wgpu-hal = { path = "../hal" }
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -7632,8 +7632,6 @@
+ [[package]]
+ name = "wgpu-hal"
+ version = "28.0.1"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "44d6cb474beb218824dcc9e1ce679d973f719262789bfb27407da560cac20eeb"
+ dependencies = [
+  "android_system_properties",
+  "arrayvec",
+--- a/src/ghostty.rs
++++ b/src/ghostty.rs
+@@ -124,6 +124,8 @@
+     pub selection: Option<Selection>,
+     cells: Vec<Cell>,
+     refreshed_rows: Vec<u8>,
++    pub(crate) viewport_generation: u64,
++    pub(crate) broad_refresh: bool,
+     viewport: Option<(usize, usize, bool)>,
+     #[cfg(test)]
+     rows_read: usize,
+@@ -175,6 +177,8 @@
+             selection: None,
+             cells: vec![],
+             refreshed_rows: vec![],
++            viewport_generation: 0,
++            broad_refresh: true,
+             viewport: None,
+             #[cfg(test)]
+             rows_read: 0,
+@@ -446,6 +450,13 @@
+             } else {
+                 complete &= self.read_row(index, &mut scratch, &mut cells);
+             }
++        }
++        // Force a new presentation baseline on reflow, scroll, buffer switch,
++        // failed reads or broad changes. Multiple refreshes can precede a draw.
++        self.broad_refresh =
++            !incremental || !complete || dirty.iter().filter(|&&b| b != 0).nth(4).is_some();
++        if self.broad_refresh {
++            self.viewport_generation = self.viewport_generation.wrapping_add(1);
+         }
+         self.refreshed_rows = dirty;
+         self.cells = cells;
+@@ -601,7 +612,6 @@
+ #[derive(Default)]
+ pub struct Frame(Vec<(u32, Handle, Rectangle, Rectangle)>);
+ impl Frame {
+-    #[cfg(test)]
+     pub fn is_empty(&self) -> bool {
+         self.0.is_empty()
+     }
+--- a/src/terminal_box.rs
++++ b/src/terminal_box.rs
+@@ -796,7 +796,34 @@
+             let term = terminal.term.lock();
+             let display_offset = term.bar().1;
+             let cursor = term.cursor;
++            let generation = term.viewport_generation;
++            let eligible = !term.broad_refresh
++                && display_offset == 0
++                && term.selection.is_none()
++                && terminal.graphics.is_empty()
++                && !self.disabled
++                && !self.context_menu_open
++                && state.preedit.as_ref().is_none_or(|p| p.content.is_empty())
++                && state.dragging.is_none()
++                && terminal.active_regex_match.is_none()
++                && terminal.active_hyperlink_id.is_none();
+             drop(term);
++            if let Renderer::Primary(gpu) = renderer {
++                let cell = terminal.size();
++                let caret = (cursor.shape != CursorShape::Hidden).then(|| Rectangle {
++                    x: view_position.x + cursor.point.column.0 as f32 * cell.cell_width,
++                    y: view_position.y + cursor.point.line.0 as f32 * cell.cell_height,
++                    width: cell.cell_width,
++                    height: cell.cell_height,
++                });
++                gpu.terminal_damage(
++                    std::sync::Arc::as_ptr(&terminal.term) as usize,
++                    generation,
++                    Rectangle::new(view_position, Size::new(view_w as f32, view_h as f32)),
++                    caret,
++                    eligible,
++                );
++            }
+ 
+             // Skip drawing cursor when scrolled - the cursor is below the visible viewport
+             if display_offset > 0 {

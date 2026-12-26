@@ -1,0 +1,85 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -117,3 +117,15 @@
+     // The default color of the text area.
+     pub default_color: Color,
+ }
++
++/// Visual identity, independent of atlas slot reuse and atlas repacking.
++#[derive(Clone, Copy, PartialEq, Eq)]
++pub struct Ink {
++    key: CacheKey,
++    color: u32,
++    origin: [i32; 2],
++    depth: u32,
++    kind: u16,
++    /// Clipped physical (x, y, width, height).
++    pub rect: [i32; 4],
++}
+--- a/src/text_render.rs
++++ b/src/text_render.rs
+@@ -17,10 +17,22 @@
+     vertex_buffer_size: u64,
+     pipeline: RenderPipeline,
+     glyph_vertices: Vec<GlyphToRender>,
++    track_ink: bool,
++    ink: Vec<crate::Ink>,
+     glyphs_to_render: u32,
+ }
+ 
+ impl TextRenderer {
++    /// Enable recording for the next text preparation.
++    pub fn track_ink(&mut self, enabled: bool) {
++        self.track_ink = enabled;
++    }
++
++    /// Physical ink after rasterization and clipping, in draw order.
++    pub fn ink(&self) -> &[crate::Ink] {
++        &self.ink
++    }
++
+     /// Creates a new `TextRenderer`.
+     pub fn new(
+         atlas: &mut TextAtlas,
+@@ -44,6 +56,8 @@
+             vertex_buffer_size,
+             pipeline,
+             glyph_vertices: Vec::new(),
++            track_ink: false,
++            ink: Vec::new(),
+             glyphs_to_render: 0,
+         }
+     }
+@@ -63,6 +77,7 @@
+     ) -> Result<(), PrepareError> {
+         self.staging_belt.recall();
+         self.glyph_vertices.clear();
++        self.ink.clear();
+ 
+         let resolution = viewport.resolution();
+ 
+@@ -219,6 +234,7 @@
+                         continue;
+                     }
+ 
++                    let origin = [x, y];
+                     // Clip left ege
+                     if x < bounds_min_x {
+                         let right_shift = bounds_min_x - x;
+@@ -254,6 +270,16 @@
+ 
+                     let depth = metadata_to_depth(glyph.metadata);
+ 
++                    if self.track_ink {
++                        self.ink.push(crate::Ink {
++                            key: cache_key,
++                            color: color.0,
++                            origin,
++                            rect: [x, y, width, height],
++                            depth: depth.to_bits(),
++                            kind: content_type as u16,
++                        });
++                    }
+                     self.glyph_vertices.push(GlyphToRender {
+                         pos: [x, y],
+                         dim: [width as u16, height as u16],
